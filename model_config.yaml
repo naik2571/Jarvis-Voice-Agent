@@ -1,0 +1,31 @@
+# ==============================================================================
+# JARVIS AI OS — UNIVERSAL MODEL ROUTER CONFIGURATION (model_config.yaml)
+# Based on Universal API Architecture & Fallback Blueprint
+# ==============================================================================
+
+routing_strategy: latency_and_fallback
+timeout: 30
+num_retries: 2
+
+# Tiered Fallback Chain:
+# Tier 1: Primary Model (User's preferred choice: Gemini, OpenAI, DeepSeek, Groq, Claude)
+# Tier 2: Secondary Cloud Fallback (Triggered on 429 Rate Limit, 500 error, or timeout)
+# Tier 3: Zero-Cost Local Hardware Fallback (Ollama running locally on PC)
+
+tiers:
+  primary:
+    provider: gemini
+    model: gemini-flash-latest
+    rpm_threshold: 15
+
+  backup:
+    provider: deepseek
+    model: deepseek-chat
+
+  local:
+    provider: ollama
+    model: llama3.2:1b
+    api_base: http://localhost:11434/v1
+
+fallbacks:
+  jarvis-primary: ["jarvis-backup", "jarvis-local"]

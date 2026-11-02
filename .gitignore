@@ -1,0 +1,34 @@
+# Environment & Secrets
+.env
+.env.*
+*.env
+*.key
+*.pem
+.license_cache/
+.user_meta.json
+
+# Binaries & Executables
+cloudflared.exe
+*.exe
+*.dll
+*.onnx
+
+# Python & Build
+__pycache__/
+*.py[cod]
+venv/
+env/
+.venv/
+build/
+dist/
+
+# Media & Temp Files
+media/
+temp_voice.wav
+*.log
+
+# IDEs & System
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

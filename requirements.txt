@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+python-multipart
+ollama
+openai
+duckduckgo-search
+mss
+pillow
+pyautogui
+uiautomation
+pygame
+sounddevice
+fpdf
+python-dotenv

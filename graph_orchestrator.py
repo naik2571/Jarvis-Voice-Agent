@@ -1,0 +1,456 @@
+from typing import TypedDict, Annotated, Optional
+from langgraph.graph import StateGraph, START, END
+try:
+    from langgraph.types import RetryPolicy
+except ImportError:
+    try:
+        from langgraph.pregel.types import RetryPolicy
+    except ImportError:
+        RetryPolicy = None
+# P5/LEAK-03: SqliteSaver moves checkpoints off-heap → RAM stays flat over long sessions
+try:
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    _USE_SQLITE_SAVER = True
+except ImportError:
+    from langgraph.checkpoint.memory import MemorySaver
+    _USE_SQLITE_SAVER = False
+import operator
+import re
+import difflib
+import subprocess
+import os
+import threading
+
+from commands_db import EXIT_COMMANDS, WEB_APPS, WIN_APPS, MACRO_CMDS
+from local_engine import LocalEngine
+from cloud_engine import CloudEngine
+from logger_service import log_routing, log_security
+import json
+
+local_engine = LocalEngine()
+cloud_engine = CloudEngine()
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _bounded_chunks(left: list, right: list) -> list:
+    """Bounded reducer: keeps only the last 100 stream chunks to prevent MemorySaver RAM leak."""
+    return (left + right)[-100:]
+
+# Keywords that signal the user wants the cloud AI to use a dangerous tool.
+# When matched, cloud_safety_check routes to cloud_requires_approval_node (ARCH-01).
+_CLOUD_DANGEROUS_KEYWORDS = {
+    "run command", "execute", "terminal", "cmd", "powershell", "bash",
+    "delete", "remove", "rm ", "format", "kill ", "terminate",
+    "uninstall", "write file", "modify file", "edit file", "update file",
+    "create file", "run script", "run code", "run sandboxed", "run test",
+    "launch server", "start server", "dev server",
+}
+
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+
+class AgentState(TypedDict):
+    command: str
+    user_image_path: Optional[str]
+    safe_mode: bool
+
+    intent_action: Optional[str]
+    intent_target: Optional[str]
+
+    # Local-path HITL
+    requires_approval: bool
+    is_dangerous: bool
+
+    # Cloud-path HITL (ARCH-01)
+    cloud_requires_approval: bool
+    cloud_is_dangerous: bool
+    dangerous_approved: Optional[bool]
+
+    final_response: str
+    streamed_chunks: Annotated[list[str], _bounded_chunks]
+
+# ---------------------------------------------------------------------------
+# Nodes
+# ---------------------------------------------------------------------------
+
+
+def _get_fastembed_similarity(cmd, intents):
+    try:
+        from fastembed import TextEmbedding
+        import numpy as np
+    except ImportError:
+        return None, 0.0
+
+    global _embedding_model
+    if '_embedding_model' not in globals():
+        global _embedding_model
+        _embedding_model = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
+    
+    # Simple embedding extraction
+    cmd_emb = list(_embedding_model.embed([cmd]))[0]
+    best_match = None
+    best_score = -1
+    
+    for intent in intents:
+        i_emb = list(_embedding_model.embed([intent]))[0]
+        score = np.dot(cmd_emb, i_emb) / (np.linalg.norm(cmd_emb) * np.linalg.norm(i_emb))
+        if score > best_score:
+            best_score = score
+            best_match = intent
+            
+    return best_match, best_score
+
+def nlp_router(state: AgentState):
+    cmd_lower = state["command"].lower().strip()
+    
+    if cmd_lower in EXIT_COMMANDS:
+        return {"intent_action": "TERMINATE", "is_dangerous": True}
+
+    # 1. Deterministic Fast-Path (Exact macros, volume, and app launches: <1ms latency)
+    for key in MACRO_CMDS.keys():
+        if key in cmd_lower:
+            return {"intent_action": "NATIVE_MACRO", "intent_target": key, "is_dangerous": False}
+
+    if "volume" in cmd_lower:
+        import re
+        match = re.search(r'\d+', cmd_lower)
+        if match:
+            return {"intent_action": "NATIVE_VOLUME", "intent_target": match.group(), "is_dangerous": False}
+
+    is_open_cmd = False
+    app_name = ""
+    if cmd_lower.startswith("open ") or cmd_lower.startswith("launch "):
+        is_open_cmd = True
+        app_name = cmd_lower.replace("open ", "").replace("launch ", "").strip()
+        import re
+        app_name = re.sub(r'[^a-zA-Z0-9 ]', '', app_name).strip()
+
+    if is_open_cmd and app_name:
+        import difflib
+        all_apps = list(WEB_APPS.keys()) + list(WIN_APPS.keys()) + list(MACRO_CMDS.keys())
+        matches = difflib.get_close_matches(app_name, all_apps, n=1, cutoff=0.55)
+        if matches:
+            app_name = matches[0]
+
+        if ' in ' in app_name or ' with ' in app_name or '.' in app_name:
+            is_open_cmd = False
+        else:
+            return {"intent_action": "NATIVE_OPEN", "intent_target": app_name, "is_dangerous": False}
+
+    # 2. Semantic Classifier Tier (FastEmbed)
+    hardcoded_intents = ["turn up the volume", "mute the sound", "shut down", "open browser", "open terminal"]
+    try:
+        match, score = _get_fastembed_similarity(cmd_lower, hardcoded_intents)
+        if score > 0.85:
+            if "volume" in match or "mute" in match:
+                return {"intent_action": "NATIVE_VOLUME", "intent_target": "50", "is_dangerous": False}
+            elif "browser" in match:
+                return {"intent_action": "NATIVE_OPEN", "intent_target": "chrome", "is_dangerous": False}
+            elif "shut down" in match or "stop" in match:
+                return {"intent_action": "TERMINATE", "is_dangerous": True}
+    except Exception as e:
+        print("FastEmbed Error:", e)
+
+    cloud_triggers = [
+        "look", "screen", "see", "code", "search", "online", "who", "what",
+        "where", "when", "why", "how", "price", "tell me", "what is this", "image",
+        "choose", "select", "click", "type", "tap", "press", "profile", "account",
+        "login", "button", "fill", "enter", "textbox", "input", "form", "field",
+        "prompt", "chatbox", "gemini", "box", "first name", "last name", "full name",
+        "setup profile", "update profile", "my profile"
+    ]
+    if state.get("user_image_path") and ("copy" in cmd_lower or "paste" in cmd_lower or "clipboard" in cmd_lower):
+        return {"intent_action": "NATIVE_CLIPBOARD", "intent_target": cmd_lower, "is_dangerous": False}
+
+    if state.get("user_image_path") or any(trigger in cmd_lower for trigger in cloud_triggers):
+        return {"intent_action": "CLOUD_BRAIN", "is_dangerous": False}
+
+    return {"intent_action": "LOCAL_NLP", "is_dangerous": False}
+
+
+def cloud_safety_check(state: AgentState):
+    """
+    ARCH-01 — Pre-flight gate between nlp_router and cloud_agent.
+
+    Scans the user command for keywords that indicate a request to invoke
+    a dangerous cloud tool (terminal, file write, kill, delete, etc.).
+    Sets cloud_is_dangerous=True if found, causing route_after_cloud_safety
+    to pause at cloud_requires_approval_node before the cloud engine runs.
+
+    If safe_mode is active, cloud_engine already strips dangerous tools,
+    so the gate is skipped.
+    """
+    if state.get("safe_mode", False):
+        return {"cloud_is_dangerous": False, "cloud_requires_approval": False, "dangerous_approved": False}
+
+    cmd_lower = state["command"].lower()
+    is_dangerous = any(keyword in cmd_lower for keyword in _CLOUD_DANGEROUS_KEYWORDS)
+    if is_dangerous:
+        log_security("DANGEROUS_COMMAND_FLAGGED", f"Command '{cmd_lower}' flagged for HITL user confirmation.")
+    return {"cloud_is_dangerous": is_dangerous, "cloud_requires_approval": False, "dangerous_approved": False}
+
+
+def cloud_requires_approval_node(state: AgentState):
+    """Mirror of requires_approval_node for the cloud execution path. Exists to be interrupted."""
+    return {"cloud_requires_approval": True}
+
+
+def requires_approval_node(state: AgentState):
+    """Exists to be interrupted before dangerous local/native actions."""
+    return {"requires_approval": True}
+
+
+def native_executor(state: AgentState):
+    action = state.get("intent_action")
+    target = state.get("intent_target")
+    response = ""
+
+    if action == "NATIVE_OPEN":
+        if target in WEB_APPS:
+            import webbrowser
+            webbrowser.open(WEB_APPS[target])          # no subprocess needed — no CMD flash
+            response = f"[EN] I have opened {target}."
+        elif target in WIN_APPS:
+            # CREATE_NO_WINDOW suppresses the CMD window that shell=True used to spawn
+            subprocess.Popen(
+                WIN_APPS[target],
+                shell=False,
+                creationflags=subprocess.CREATE_NO_WINDOW
+            )
+            response = f"[EN] I have opened {target}."
+        else:
+            from system_tools import find_and_launch_app
+            success = find_and_launch_app(target)
+            if success:
+                response = f"[EN] I have opened {target}."
+            else:
+                return {"intent_action": "CLOUD_BRAIN"}
+
+    elif action == "NATIVE_VOLUME":
+        vol = int(target)
+        try:
+            import pyautogui
+            pyautogui.FAILSAFE = False
+            pyautogui.press('volumemute'); pyautogui.press('volumemute')
+            for _ in range(50): pyautogui.press('volumedown')
+            for _ in range(vol // 2): pyautogui.press('volumeup')
+        except Exception as e:
+            print(f"[NATIVE_VOLUME] Error: {e}")
+        response = f"[EN] Volume set to {vol}%."
+
+    elif action == "NATIVE_MACRO":
+        action_tuple = MACRO_CMDS[target]
+        try:
+            import pyautogui
+            pyautogui.FAILSAFE = False
+            if action_tuple[0] == "hotkey":
+                pyautogui.hotkey(*action_tuple[1])
+            elif action_tuple[0] == "press":
+                pyautogui.press(action_tuple[1][0])
+        except Exception as e:
+            print(f"[NATIVE_MACRO] Error: {e}")
+        response = f"[EN] Executed shortcut for {target}."
+
+    elif action == "TERMINATE":
+        response = "Shutting down the Smart Remote server. Goodbye sir."
+        def kill():
+            import time; time.sleep(2)
+            import signal; os.kill(os.getpid(), signal.SIGTERM)
+        threading.Thread(target=kill).start()
+
+    return {"final_response": response, "requires_approval": False}
+
+
+def cloud_agent(state: AgentState):
+    cmd = state["command"]
+    cmd_lower = cmd.lower().strip()
+    img_path = state.get('user_image_path')
+    img = None
+    if img_path and os.path.exists(img_path):
+        with open(img_path, 'rb') as f:
+            img = f.read()
+    safe_mode = state.get("safe_mode", False)
+
+    # De-conflict web search: Commands asking to type, write, or enter text on the PC
+    # should NOT trigger an external DuckDuckGo research query just because they mention "search".
+    is_typing_action = (
+        any(cmd_lower.startswith(prefix) for prefix in ["type", "write", "enter", "input", "paste", "fill"])
+        or "in search" in cmd_lower or "into search" in cmd_lower or "fill" in cmd_lower
+        or "form" in cmd_lower or "profile" in cmd_lower
+    )
+
+    search_triggers = ["price", "rank", "news", "weather", "search", "find", "top",
+                       "look up", "online", "today", "current"]
+    use_search = (not is_typing_action) and any(trigger in cmd_lower for trigger in search_triggers)
+
+    # P4/PERF-SCR: Capture screen for visual queries AND for UI actions (choose, click, type, select)
+    screen_triggers = [
+        "screen", "look", "see", "what is on", "what's on", "show me",
+        "read this", "analyse", "analyze", "image", "photo", "webcam",
+        "my desktop", "current window", "what does this",
+        "choose", "select", "click", "type", "tap", "profile", "account",
+        "button", "login", "fill", "enter", "form", "textbox", "input", "field",
+        "prompt", "chatbox", "gemini", "box", "first name", "last name", "full name",
+        "setup profile", "update profile", "my profile"
+    ]
+    needs_screen = bool(img) or any(t in cmd_lower for t in screen_triggers)
+
+    full_text = ""
+    try:
+        # dangerous_approved is True only when the user explicitly approved it via HITL
+        # This flag is forwarded to cloud_engine to allow dangerous tool calls.
+        dangerous_approved = bool(state.get("dangerous_approved", False) or state.get("cloud_is_dangerous", False))
+        for chunk in cloud_engine.process_multimodal(cmd, use_search=use_search,
+                                                     include_screen=needs_screen,
+                                                     user_image=img, stream=True,
+                                                     safe_mode=safe_mode,
+                                                     dangerous_approved=dangerous_approved):
+            if "I am sorry, we have hit our cloud rate limit" in chunk:
+                raise Exception("Cloud Rate Limit Hit")
+            full_text += chunk
+
+        if "I am sorry, we have hit our cloud rate limit" in full_text:
+            raise Exception("Cloud Rate Limit Hit")
+    except Exception as e:
+        print("Cloud failed, falling back to Local Engine for answer...")
+        intent = local_engine.parse_intent(cmd)
+        if intent.action == "CONVERSATION":
+            full_text = intent.target
+        else:
+            full_text = "[EN] I could not execute this because the Cloud API is rate limited, and my local model could not parse it."
+
+    return {
+        "final_response": full_text,
+        "dangerous_approved": False,
+        "cloud_is_dangerous": False,
+        "cloud_requires_approval": False
+    }
+
+
+def local_agent(state: AgentState):
+    cmd = state["command"]
+    intent = local_engine.parse_intent(cmd)
+
+    if "offline" in intent.target.lower():
+        # P4/PERF-SCR: same conditional screen logic as cloud_agent
+        _screen_triggers = ["screen", "look", "see", "what is on", "what's on", "show me",
+                            "read this", "analyse", "analyze", "image", "photo",
+                            "choose", "select", "click", "type", "tap", "profile", "account",
+                            "button", "login", "fill", "enter", "form", "textbox", "input", "field",
+                            "prompt", "chatbox", "gemini", "box", "first name", "last name", "full name",
+                            "setup profile", "update profile", "my profile"]
+        needs_screen = any(t in cmd.lower() for t in _screen_triggers)
+        full_text = ""
+        for chunk in cloud_engine.process_multimodal(cmd, use_search=False,
+                                                     include_screen=needs_screen,
+                                                     stream=True, safe_mode=state.get("safe_mode", False)):
+            full_text += chunk
+        return {"final_response": full_text}
+
+    action = intent.action
+    target = intent.target
+
+    if action == "TERMINATE":
+        return {"intent_action": "TERMINATE", "is_dangerous": True}
+    elif action == "CONVERSATION":
+        return {"final_response": target}
+    elif action == "LAUNCH_APP":
+        return {"intent_action": "NATIVE_OPEN", "intent_target": target}
+    elif action == "FIND_FILE":
+        from system_tools import find_file
+        path = find_file(target)
+        if path != "File not found.":
+            import subprocess
+            subprocess.Popen(f'explorer /select,"{path}"')
+            return {"final_response": "I found the file."}
+        else:
+            return {"final_response": "I could not find that file."}
+    elif action == "OS_COMMAND":
+        return {"intent_action": "OS_COMMAND", "intent_target": target, "is_dangerous": False}
+
+    return {"final_response": "Command completed."}
+
+# ---------------------------------------------------------------------------
+# Routing functions
+# ---------------------------------------------------------------------------
+
+def route_after_nlp(state: AgentState):
+    if state.get("is_dangerous"):
+        return "requires_approval_node"
+
+    action = state.get("intent_action")
+    if action in ["NATIVE_OPEN", "NATIVE_VOLUME", "NATIVE_MACRO"]:
+        return "native_executor"
+    elif action == "CLOUD_BRAIN":
+        return "cloud_safety_check"    # ARCH-01: all cloud commands pass through safety gate
+    elif action == "LOCAL_NLP":
+        return "local_agent"
+    return END
+
+
+def route_after_cloud_safety(state: AgentState):
+    """ARCH-01: Pause for approval if dangerous keyword found; else go straight to cloud_agent."""
+    if state.get("cloud_is_dangerous"):
+        return "cloud_requires_approval_node"
+    return "cloud_agent"
+
+
+def route_after_native(state: AgentState):
+    if state.get("intent_action") == "CLOUD_BRAIN":
+        return "cloud_safety_check"
+    return END
+
+
+def route_after_local(state: AgentState):
+    action = state.get("intent_action")
+    if action in ["NATIVE_OPEN", "OS_COMMAND", "TERMINATE"]:
+        if state.get("is_dangerous") or action == "OS_COMMAND":
+            return "requires_approval_node"
+        return "native_executor"
+    return END
+
+# ---------------------------------------------------------------------------
+# Graph assembly
+# ---------------------------------------------------------------------------
+
+workflow = StateGraph(AgentState)
+
+# Register all nodes
+workflow.add_node("nlp_router",                   nlp_router)
+workflow.add_node("cloud_safety_check",           cloud_safety_check)           # ARCH-01
+workflow.add_node("cloud_requires_approval_node", cloud_requires_approval_node) # ARCH-01
+workflow.add_node("requires_approval_node",       requires_approval_node)
+workflow.add_node("native_executor",              native_executor)
+if RetryPolicy:
+    workflow.add_node("cloud_agent",                  cloud_agent, retry=RetryPolicy(max_attempts=3, initial_interval=1))
+else:
+    workflow.add_node("cloud_agent",                  cloud_agent)
+workflow.add_node("local_agent",                  local_agent)
+
+# Wire edges
+workflow.add_edge(START, "nlp_router")
+workflow.add_conditional_edges("nlp_router",            route_after_nlp)
+workflow.add_conditional_edges("cloud_safety_check",    route_after_cloud_safety)   # ARCH-01
+workflow.add_edge("cloud_requires_approval_node",       "cloud_agent")              # ARCH-01: on resume → cloud_agent
+workflow.add_edge("requires_approval_node",             "native_executor")
+workflow.add_conditional_edges("native_executor",       route_after_native)
+workflow.add_edge("cloud_agent",                        END)
+workflow.add_conditional_edges("local_agent",           route_after_local)
+
+# Compile — interrupt BEFORE both approval gate nodes (local path + cloud path)
+if _USE_SQLITE_SAVER:
+    import os as _os
+    _db_path = _os.path.join(_os.path.dirname(__file__), "jarvis_checkpoints.db")
+    memory = SqliteSaver.from_conn_string(_db_path)   # P5/LEAK-03: off-heap checkpoints
+    print("[SYSTEM] LangGraph using SqliteSaver — checkpoints stored in jarvis_checkpoints.db")
+else:
+    memory = MemorySaver()
+    print("[SYSTEM] LangGraph using MemorySaver (SqliteSaver not available in this version)")
+
+jarvis_graph = workflow.compile(
+    checkpointer=memory,
+    interrupt_before=["requires_approval_node", "cloud_requires_approval_node"]  # ARCH-01
+)
