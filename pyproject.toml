@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jarvis-ai-os"
+version = "2.0.0"
+description = "Jarvis AI OS — Unified CLI, Web App, and Two-Lane Execution Bridge"
+requires-python = ">=3.10"
+
+[project.scripts]
+jarvis = "cli:main"
+
+[tool.setuptools]
+py-modules = [
+    "cli",
+    "execution_bridge",
+    "voice_input",
+    "graph_main",
+    "graph_server",
+    "graph_orchestrator",
+    "orchestrator",
+    "cloud_engine",
+    "local_engine",
+    "model_router",
+    "commands_db",
+    "system_tools",
+    "logger_service",
+    "profile_vault",
+    "license_manager",
+    "feedback_manager",
+    "setup_wizard",
+]

@@ -26,6 +26,9 @@ dist/
 media/
 temp_voice.wav
 *.log
+*.db
+*.sqlite*
+*.egg-info/
 
 # IDEs & System
 .vscode/

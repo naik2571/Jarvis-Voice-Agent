@@ -9,7 +9,6 @@ if sys.stderr is None:
 if sys.stdin is None:
     sys.stdin = open(os.devnull, 'r')
 
-import os
 os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = "1"
 os.system('chcp 65001 >nul') # Fix Windows terminal box characters for Hindi
 import uvicorn
@@ -121,6 +120,13 @@ def thermal_power_failsafe():
     except ImportError:
         wmi = None
         
+    wmi_client = None
+    if wmi:
+        try:
+            wmi_client = wmi.WMI(namespace="root\\wmi")
+        except Exception:
+            wmi_client = None
+
     while True:
         time.sleep(60)
         try:
@@ -129,17 +135,20 @@ def thermal_power_failsafe():
                 print(f"\n[CRITICAL] Battery at {battery.percent}%. Hibernating to protect state.")
                 subprocess.run(["shutdown", "/h"], shell=False)  # NEW-01: no shell spawning
                 
-            if wmi:
-                w = wmi.WMI(namespace="root\\wmi")
+            if wmi_client is not None:
                 try:
-                    temps = w.MSAcpi_ThermalZoneTemperature()
+                    temps = wmi_client.MSAcpi_ThermalZoneTemperature()
                     for t in temps:
                         celsius = (t.CurrentTemperature / 10.0) - 273.15
                         if celsius > 85.0:
                             print(f"\n[CRITICAL] CPU Temp at {celsius}C. Hibernating to protect hardware.")
                             subprocess.run(["shutdown", "/h"], shell=False)  # NEW-01: no shell spawning
-                except:
-                    pass
+                except Exception:
+                    # Re-create WMI client only if the COM connection drops
+                    try:
+                        wmi_client = wmi.WMI(namespace="root\\wmi")
+                    except Exception:
+                        wmi_client = None
         except Exception:
             pass
 
@@ -191,12 +200,8 @@ if __name__ == "__main__":
 
     prevent_sleep()
 
-    # ── Auto-Start Local Engine (Ollama) in Background ──
-    try:
-        from local_engine import ensure_ollama_running
-        threading.Thread(target=ensure_ollama_running, daemon=True).start()
-    except Exception as e:
-        pass
+    # Note: Ollama auto-start is already triggered once by LocalEngine.__init__()
+    # during graph_server -> graph_orchestrator import. No duplicate thread needed here.
 
     # ── Feedback & Review Check (7-Day Trial-End & 30-Day Recurring) ──
     try:

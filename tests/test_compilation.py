@@ -13,6 +13,8 @@ def run_tests():
         "graph_orchestrator.py",
         "graph_server.py",
         "graph_main.py",
+        "execution_bridge.py",
+        "cli.py",
         "commands_db.py",
         "system_tools.py",
         "feedback_manager.py",
@@ -21,15 +23,9 @@ def run_tests():
         "orchestrator.py",
         "logger_service.py",
         "profile_vault.py",
-        "cloud_agent.py",
-        "main.py",
         "setup_wizard.py",
-        "speech.py",
-        "voice_manager.py",
         "mcp_server.py",
         "model_router.py",
-        "generate_statistics_pdf.py",
-        "generate_jarvis_pdfs.py"
     ]
 
     for fname in core_files:

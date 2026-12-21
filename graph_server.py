@@ -5,7 +5,7 @@ from fastapi import FastAPI, Form, File, UploadFile, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from typing import Optional
-from graph_orchestrator import jarvis_graph
+from graph_orchestrator import jarvis_graph, local_engine as _shared_local, cloud_engine as _shared_cloud
 import os
 import sys
 import hmac
@@ -15,20 +15,32 @@ from collections import defaultdict
 import time as _time_module
 from dotenv import load_dotenv
 
-# INITIALIZE ORCHESTRATOR GLOBALLY ONCE
+# INITIALIZE ORCHESTRATOR GLOBALLY ONCE — reusing graph_orchestrator singletons & lazy-loading Piper TTS
 from orchestrator import HybridOrchestrator
-orchestrator = HybridOrchestrator()
+orchestrator = HybridOrchestrator(local_engine=_shared_local, cloud_engine=_shared_cloud, lazy_voice=True)
 from logger_service import log_command, log_response, log_security, get_recent_logs, LOG_FILE
+from execution_bridge import get_bridge
+import asyncio as _asyncio
+
+_bridge = get_bridge()
+_server_serial_lock = _asyncio.Lock()
 
 # --- Per-IP rate limiter (no external dependency) ---
 _request_log: dict = defaultdict(list)
 
 def _is_rate_limited(ip: str, max_req: int = 15, window: int = 60) -> bool:
     now = _time_module.time()
-    _request_log[ip] = [t for t in _request_log[ip] if now - t < window]
-    if len(_request_log[ip]) >= max_req:
+    # Periodic prune runs even for brand-new IPs so one-shot scanners cannot grow _request_log unboundedly
+    if len(_request_log) > 256:
+        stale_ips = [k for k, v in _request_log.items() if not v or now - v[-1] >= window]
+        for k in stale_ips:
+            _request_log.pop(k, None)
+    recent = [t for t in _request_log.get(ip, []) if now - t < window]
+    if len(recent) >= max_req:
+        _request_log[ip] = recent
         return True
-    _request_log[ip].append(now)
+    recent.append(now)
+    _request_log[ip] = recent
     return False
 
 # --- One-time approval token store (CRIT-03) ---
@@ -909,40 +921,61 @@ HTML_CONTENT = """
         });
 
         
+        const recognitionLang = "__JARVIS_SPEECH_LANG__";
         if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
             const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
             const recognition = new SpeechRecognition();
             recognition.continuous = false;
             recognition.interimResults = false;
-            recognition.lang = 'en-US';
+            recognition.lang = recognitionLang;
             
             let isRecording = false;
+            const defaultPlaceholder = inputField.placeholder;
             
             micBtn.onclick = function() {
                 if (isRecording) {
                     recognition.stop();
                     return;
                 }
-                recognition.start();
+                try {
+                    recognition.start();
+                } catch (err) {
+                    console.warn('Speech start skipped:', err);
+                }
+            };
+
+            recognition.onstart = function() {
                 micBtn.classList.add('recording');
                 isRecording = true;
+                inputField.placeholder = `Listening (${recognitionLang})...`;
                 if (document.getElementById('toggle-haptics').checked && 'vibrate' in navigator) navigator.vibrate(50);
             };
             
             recognition.onresult = function(event) {
                 inputField.value = event.results[0][0].transcript;
+                inputField.placeholder = defaultPlaceholder;
                 sendCommand();
             };
             
             recognition.onend = function() {
                 micBtn.classList.remove('recording');
                 isRecording = false;
+                inputField.placeholder = defaultPlaceholder;
             };
             
             recognition.onerror = function(event) {
                 console.error('Speech error', event);
                 micBtn.classList.remove('recording');
                 isRecording = false;
+                const code = (event && event.error) || 'unknown';
+                const msgs = {
+                    'not-allowed': 'Mic permission blocked — allow microphone access.',
+                    'no-speech': 'No speech detected — tap mic and try again.',
+                    'audio-capture': 'No microphone found on this device.',
+                    'network': 'Speech service network error.'
+                };
+                inputField.placeholder = msgs[code] || `Mic error: ${code}`;
+                setTimeout(() => { if (!isRecording) inputField.placeholder = defaultPlaceholder; }, 3500);
             };
         } else {
             micBtn.style.display = 'none';
@@ -952,9 +985,30 @@ HTML_CONTENT = """
 </html>
 """
 
+def _resolve_speech_lang() -> str:
+    """Map JARVIS_SPEECH_LANG / JARVIS_LANG_CODE env vars to a BCP-47 SpeechRecognition tag."""
+    explicit = (os.getenv("JARVIS_SPEECH_LANG") or "").strip()
+    if explicit:
+        return explicit
+    code = (os.getenv("JARVIS_LANG_CODE") or "").strip().upper()
+    mapping = {
+        "EN": "en-IN",
+        "HI": "hi-IN",
+        "ES": "es-ES",
+        "FR": "fr-FR",
+        "DE": "de-DE",
+        "JA": "ja-JP",
+        "ZH": "zh-CN",
+        "AR": "ar-SA",
+        "PT": "pt-BR",
+        "RU": "ru-RU",
+    }
+    return mapping.get(code, "en-IN")
+
+
 @app.get("/", response_class=HTMLResponse)
 async def get_ui():
-    return HTML_CONTENT
+    return HTML_CONTENT.replace("__JARVIS_SPEECH_LANG__", _resolve_speech_lang())
 
 
 @app.post("/command_stream")
@@ -980,65 +1034,66 @@ async def execute_command_stream(request: Request, command: str = Form(...), ima
 
     async def generator():
         import json
-        orchestrator.play_on_laptop = (laptop_speaker == "true")
+        async with _server_serial_lock:
+            with _bridge.exclusive_context(name=f"stream:{command[:40]}"):
+                orchestrator.play_on_laptop = (laptop_speaker == "true")
 
-        # 1. Provide input to the graph
-        inputs = {
-            "command": command,
-            "user_image_path": image_path,
-            "safe_mode": (safe_mode == "true")
-        }
+                # 1. Provide input to the graph
+                inputs = {
+                    "command": command,
+                    "user_image_path": image_path,
+                    "safe_mode": (safe_mode == "true")
+                }
 
-        # 2. Stream events from LangGraph
-        try:
-            from graph_orchestrator import jarvis_graph
-            async for event in jarvis_graph.astream_events(inputs, session_config, version="v2"):
-                kind = event["event"]
-                if kind == "on_chat_model_stream":
-                    yield event["data"]["chunk"].content
-                elif kind == "on_chain_end":
-                    node_name = event.get("name", "")
-                    if node_name in ["native_executor", "local_agent", "cloud_agent"]:
-                        output = event.get("data", {}).get("output", {})
-                        if isinstance(output, dict) and "final_response" in output:
-                            final_text = output["final_response"]
-                            log_response(command, final_text)
-                            import asyncio
-                            yield final_text
-                            tts_tag = await asyncio.to_thread(orchestrator.speak, final_text, return_tag=True)
-                            if tts_tag:
-                                yield "\n" + tts_tag
-        except Exception as err:
-            err_msg = f"I encountered an error executing that command: {err}"
-            log_response(command, err_msg)
-            yield err_msg
+                # 2. Stream events from LangGraph
+                try:
+                    from graph_orchestrator import jarvis_graph
+                    async for event in jarvis_graph.astream_events(inputs, session_config, version="v2"):
+                        kind = event["event"]
+                        if kind == "on_chat_model_stream":
+                            yield event["data"]["chunk"].content
+                        elif kind == "on_chain_end":
+                            node_name = event.get("name", "")
+                            if node_name in ["native_executor", "local_agent", "cloud_agent"]:
+                                output = event.get("data", {}).get("output", {})
+                                if isinstance(output, dict) and "final_response" in output:
+                                    final_text = output["final_response"]
+                                    log_response(command, final_text)
+                                    yield final_text
+                                    tts_tag = await _asyncio.to_thread(orchestrator.speak, final_text, return_tag=True)
+                                    if tts_tag:
+                                        yield "\n" + tts_tag
+                except Exception as err:
+                    err_msg = f"I encountered an error executing that command: {err}"
+                    log_response(command, err_msg)
+                    yield err_msg
 
-        # 3. Check if graph paused for HITL approval (local or cloud path)
-        state = jarvis_graph.get_state(session_config)
-        next_nodes = state.next or []
+                # 3. Check if graph paused for HITL approval (local or cloud path)
+                state = jarvis_graph.get_state(session_config)
+                next_nodes = state.next or []
 
-        paused_on_local = "requires_approval_node" in next_nodes
-        paused_on_cloud = "cloud_requires_approval_node" in next_nodes
+                paused_on_local = "requires_approval_node" in next_nodes
+                paused_on_cloud = "cloud_requires_approval_node" in next_nodes
 
-        if paused_on_local or paused_on_cloud:
-            # --- CRIT-03: Generate one-time token bound to this session ---
-            approval_token = secrets.token_urlsafe(32)
-            _pending_approval["token"] = approval_token
-            _pending_approval["thread_id"] = thread_id
-            _pending_approval["path"] = "cloud" if paused_on_cloud else "local"  # NEW-04
+                if paused_on_local or paused_on_cloud:
+                    # --- CRIT-03: Generate one-time token bound to this session ---
+                    approval_token = secrets.token_urlsafe(32)
+                    _pending_approval["token"] = approval_token
+                    _pending_approval["thread_id"] = thread_id
+                    _pending_approval["path"] = "cloud" if paused_on_cloud else "local"  # NEW-04
 
-            action = state.values.get("intent_action") or state.values.get("command", "")
-            target = state.values.get("intent_target", "")
-            path   = "cloud" if paused_on_cloud else "local"
+                    action = state.values.get("intent_action") or state.values.get("command", "")
+                    target = state.values.get("intent_target", "")
+                    path   = "cloud" if paused_on_cloud else "local"
 
-            payload = json.dumps({
-                "type": "interactive_approval",
-                "path": path,
-                "action": action,
-                "target": target,
-                "approval_token": approval_token
-            })
-            yield f"__JSON_PAYLOAD_START__\n{payload}\n__JSON_PAYLOAD_END__"
+                    payload = json.dumps({
+                        "type": "interactive_approval",
+                        "path": path,
+                        "action": action,
+                        "target": target,
+                        "approval_token": approval_token
+                    })
+                    yield f"__JSON_PAYLOAD_START__\n{payload}\n__JSON_PAYLOAD_END__"
 
     return StreamingResponse(generator(), media_type="text/plain")
 
@@ -1052,7 +1107,14 @@ async def execute_command(command: str = Form(...), image: Optional[UploadFile] 
         image_path = os.path.join(media_dir, f"upload_{int(_time_module.time())}.png")
         with open(image_path, "wb") as f:
             f.write(await image.read())
-    response = orchestrator.process_command(command, image_path)
+    async with _server_serial_lock:
+        response = await _asyncio.to_thread(
+            _bridge.run,
+            orchestrator.process_command,
+            command,
+            image_path,
+            name=f"cmd:{command[:40]}",
+        )
     return {"response": response}
 
 
@@ -1107,6 +1169,13 @@ async def stop_audio(pin: str = Form(None)):
             pygame.mixer.music.stop()
     await asyncio.to_thread(_stop)
     return {"status": "stopped"}
+
+@app.get("/bridge")
+async def bridge_status(pin: str = None):
+    """Retrieve live ExecutionBridge queue and active task status."""
+    if pin and not hmac.compare_digest(pin.strip(), CORRECT_PIN.strip()):
+        return {"error": "Unauthorized. Incorrect PIN."}
+    return {"status": "ok", "bridge": _bridge.status()}
 
 @app.get("/logs")
 async def view_activity_logs(lines: int = 50, pin: str = None):

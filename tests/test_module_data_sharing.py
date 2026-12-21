@@ -119,11 +119,8 @@ def run_tests():
         assert hasattr(cloud_engine, "get_user_profile"), "cloud_engine missing get_user_profile import"
     runner.run_case("Profile Vault: Shared profile data injection contract with CloudEngine", test_profile_vault_data_sharing)
 
-    # 8. Speech & Voice Manager Multilingual Data Sharing
+    # 8. Multilingual Voice Catalog (languages.json)
     def test_voice_manager_data_sharing():
-        from voice_manager import list_available_voices
-        voices = list_available_voices()
-        assert isinstance(voices, list), "list_available_voices did not return a list"
         import json
         lang_path = os.path.join(JARVIS_ROOT, "languages.json")
         assert os.path.exists(lang_path), "languages.json missing from Jarvis root"
@@ -131,7 +128,7 @@ def run_tests():
             lang_data = json.load(f)
         assert "Hindi" in lang_data, "Hindi configuration missing from languages.json"
         assert "Spanish" in lang_data, "Spanish configuration missing from languages.json"
-    runner.run_case("Speech & Voice Manager: Multilingual voice catalog contract", test_voice_manager_data_sharing)
+    runner.run_case("Multilingual Catalog: languages.json contract", test_voice_manager_data_sharing)
 
     # 9. Hardware Spec Detection & Dynamic Model Auto-Tiering
     def test_hardware_spec_auto_tiering():

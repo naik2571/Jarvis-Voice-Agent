@@ -1,41 +1,57 @@
 import os
 import subprocess
 import sys
-import numpy as np
-import sounddevice as sd
-from piper.voice import PiperVoice
 from local_engine import LocalEngine
 from cloud_engine import CloudEngine
 from system_tools import find_file
 
 class HybridOrchestrator:
-    def __init__(self):
-        self.local = LocalEngine()
-        self.cloud = CloudEngine()
-        
-        # Initialize Piper Neural TTS (English)
-        print("Loading English Voice Model (Piper TTS)...")
-        voice_model_path = os.path.join(os.path.dirname(__file__), "piper_voices", "voice.onnx")
-        try:
-            self.voice = PiperVoice.load(voice_model_path)
-            self.sample_rate = self.voice.config.sample_rate
-        except Exception as e:
-            print(f"Failed to load English Piper voice: {e}")
-            self.voice = None
-            
-        # Initialize Dynamic Secondary Language Voice (Piper TTS)
+    def __init__(self, local_engine=None, cloud_engine=None, lazy_voice: bool = True):
+        # Reuse singleton engines when injected (avoids double registry scans & duplicate threads)
+        self.local = local_engine if local_engine is not None else LocalEngine()
+        self.cloud = cloud_engine if cloud_engine is not None else CloudEngine()
+
+        self._voice_loaded = False
+        self._sec_voice_loaded = False
+        self.voice = None
+        self.sample_rate = None
         self.sec_lang_code = os.environ.get("JARVIS_LANG_CODE")
         self.sec_voice_online = os.environ.get("JARVIS_VOICE_ONLINE")
         self.sec_voice_offline = None
-        
-        if self.sec_lang_code:
+        self.sec_sample_rate = None
+
+        if not lazy_voice:
+            self._ensure_voice_loaded(is_secondary=False)
+            if self.sec_lang_code:
+                self._ensure_voice_loaded(is_secondary=True)
+
+    def _ensure_voice_loaded(self, is_secondary: bool = False):
+        """Lazy-load Piper ONNX voice models only when offline TTS fallback is actually needed."""
+        if is_secondary:
+            if self._sec_voice_loaded or not self.sec_lang_code:
+                return
+            self._sec_voice_loaded = True
             print(f"Loading {self.sec_lang_code} Voice Model (Piper TTS)...")
             sec_model_path = os.path.join(os.path.dirname(__file__), "piper_voices", f"{self.sec_lang_code}.onnx")
             try:
+                from piper.voice import PiperVoice
                 self.sec_voice_offline = PiperVoice.load(sec_model_path)
                 self.sec_sample_rate = self.sec_voice_offline.config.sample_rate
             except Exception as e:
                 print(f"Failed to load secondary Piper voice: {e}")
+        else:
+            if self._voice_loaded:
+                return
+            self._voice_loaded = True
+            print("Loading English Voice Model (Piper TTS)...")
+            voice_model_path = os.path.join(os.path.dirname(__file__), "piper_voices", "voice.onnx")
+            try:
+                from piper.voice import PiperVoice
+                self.voice = PiperVoice.load(voice_model_path)
+                self.sample_rate = self.voice.config.sample_rate
+            except Exception as e:
+                print(f"Failed to load English Piper voice: {e}")
+                self.voice = None
 
     def speak(self, text: str, return_tag=False):
         is_secondary = False
@@ -88,6 +104,7 @@ class HybridOrchestrator:
                 is_online = False
                 
         if not is_online:
+            self._ensure_voice_loaded(is_secondary=is_secondary)
             audio_file = os.path.join(media_dir, filename + ".wav")
             if is_secondary and getattr(self, 'sec_voice_offline', None):
                 with wave.open(audio_file, 'w') as f:

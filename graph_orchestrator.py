@@ -14,7 +14,6 @@ try:
 except ImportError:
     from langgraph.checkpoint.memory import MemorySaver
     _USE_SQLITE_SAVER = False
-import operator
 import re
 import difflib
 import subprocess
@@ -24,8 +23,7 @@ import threading
 from commands_db import EXIT_COMMANDS, WEB_APPS, WIN_APPS, MACRO_CMDS
 from local_engine import LocalEngine
 from cloud_engine import CloudEngine
-from logger_service import log_routing, log_security
-import json
+from logger_service import log_security
 
 local_engine = LocalEngine()
 cloud_engine = CloudEngine()
@@ -77,6 +75,9 @@ class AgentState(TypedDict):
 # ---------------------------------------------------------------------------
 
 
+_embedding_model = None
+_intent_emb_cache = {}
+
 def _get_fastembed_similarity(cmd, intents):
     try:
         from fastembed import TextEmbedding
@@ -85,22 +86,28 @@ def _get_fastembed_similarity(cmd, intents):
         return None, 0.0
 
     global _embedding_model
-    if '_embedding_model' not in globals():
-        global _embedding_model
+    if _embedding_model is None:
         _embedding_model = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
-    
-    # Simple embedding extraction
-    cmd_emb = list(_embedding_model.embed([cmd]))[0]
+
+    # Batch-embed and cache normalized intent vectors so each intent is embedded only once
+    missing = [i for i in intents if i not in _intent_emb_cache]
+    if missing:
+        for text, vec in zip(missing, _embedding_model.embed(missing)):
+            norm = np.linalg.norm(vec)
+            _intent_emb_cache[text] = vec / norm if norm else vec
+
+    cmd_vec = next(_embedding_model.embed([cmd]))
+    cmd_norm = np.linalg.norm(cmd_vec)
+    cmd_emb = cmd_vec / cmd_norm if cmd_norm else cmd_vec
+
     best_match = None
-    best_score = -1
-    
+    best_score = -1.0
     for intent in intents:
-        i_emb = list(_embedding_model.embed([intent]))[0]
-        score = np.dot(cmd_emb, i_emb) / (np.linalg.norm(cmd_emb) * np.linalg.norm(i_emb))
+        score = float(np.dot(cmd_emb, _intent_emb_cache[intent]))
         if score > best_score:
             best_score = score
             best_match = intent
-            
+
     return best_match, best_score
 
 def nlp_router(state: AgentState):
@@ -168,7 +175,17 @@ def nlp_router(state: AgentState):
     if state.get("user_image_path") or any(trigger in cmd_lower for trigger in cloud_triggers):
         return {"intent_action": "CLOUD_BRAIN", "is_dangerous": False}
 
-    return {"intent_action": "LOCAL_NLP", "is_dangerous": False}
+    # Route OS-control phrases to LOCAL_NLP; default casual conversation straight to CLOUD_BRAIN
+    local_os_triggers = (
+        "open ", "launch ", "start ", "close ", "quit ", "kill ", "terminate ",
+        "find ", "locate ", "folder", "file ", "directory", "restart", "reboot",
+        "hibernate", "sleep ", "brightness", "mute", "unmute", "wifi", "bluetooth",
+        "uninstall", "minimize", "maximize", "window", "task manager",
+    )
+    if any(trigger in cmd_lower for trigger in local_os_triggers):
+        return {"intent_action": "LOCAL_NLP", "is_dangerous": False}
+
+    return {"intent_action": "CLOUD_BRAIN", "is_dangerous": False}
 
 
 def cloud_safety_check(state: AgentState):
@@ -230,15 +247,23 @@ def native_executor(state: AgentState):
                 return {"intent_action": "CLOUD_BRAIN"}
 
     elif action == "NATIVE_VOLUME":
-        vol = int(target)
+        vol = max(0, min(100, int(target)))
         try:
-            import pyautogui
-            pyautogui.FAILSAFE = False
-            pyautogui.press('volumemute'); pyautogui.press('volumemute')
-            for _ in range(50): pyautogui.press('volumedown')
-            for _ in range(vol // 2): pyautogui.press('volumeup')
-        except Exception as e:
-            print(f"[NATIVE_VOLUME] Error: {e}")
+            # Fast direct Windows Core Audio control via pycaw (~1ms vs 100 pyautogui keystrokes)
+            from pycaw.pycaw import AudioUtilities
+            endpoint = AudioUtilities.GetSpeakers().EndpointVolume
+            endpoint.SetMute(0, None)
+            endpoint.SetMasterVolumeLevelScalar(vol / 100.0, None)
+        except Exception as pycaw_err:
+            print(f"[NATIVE_VOLUME] pycaw fallback ({pycaw_err})")
+            try:
+                import pyautogui
+                pyautogui.FAILSAFE = False
+                pyautogui.press('volumemute'); pyautogui.press('volumemute')
+                for _ in range(50): pyautogui.press('volumedown')
+                for _ in range(vol // 2): pyautogui.press('volumeup')
+            except Exception as e:
+                print(f"[NATIVE_VOLUME] Error: {e}")
         response = f"[EN] Volume set to {vol}%."
 
     elif action == "NATIVE_MACRO":
@@ -442,9 +467,12 @@ workflow.add_conditional_edges("local_agent",           route_after_local)
 
 # Compile — interrupt BEFORE both approval gate nodes (local path + cloud path)
 if _USE_SQLITE_SAVER:
-    import os as _os
-    _db_path = _os.path.join(_os.path.dirname(__file__), "jarvis_checkpoints.db")
-    memory = SqliteSaver.from_conn_string(_db_path)   # P5/LEAK-03: off-heap checkpoints
+    import sqlite3 as _sqlite3
+    import atexit as _atexit
+    _db_path = os.path.join(os.path.dirname(__file__), "jarvis_checkpoints.db")
+    _ckpt_conn = _sqlite3.connect(_db_path, check_same_thread=False)
+    _atexit.register(_ckpt_conn.close)
+    memory = SqliteSaver(_ckpt_conn)   # P5/LEAK-03: off-heap checkpoints (v3+ compatible)
     print("[SYSTEM] LangGraph using SqliteSaver — checkpoints stored in jarvis_checkpoints.db")
 else:
     memory = MemorySaver()

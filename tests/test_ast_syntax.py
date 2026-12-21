@@ -26,7 +26,7 @@ def run_tests():
     def test_no_critical_syntax_anomalies():
         core_files = [
             "cloud_engine.py", "graph_orchestrator.py", "graph_server.py",
-            "local_engine.py", "profile_vault.py", "voice_manager.py", "model_router.py"
+            "local_engine.py", "profile_vault.py", "execution_bridge.py", "model_router.py"
         ]
         for fname in core_files:
             fpath = os.path.join(JARVIS_ROOT, fname)
@@ -51,7 +51,7 @@ def run_tests():
         import license_manager
         import logger_service
         import profile_vault
-        import voice_manager
+        import execution_bridge
         import model_router
         assert hasattr(graph_orchestrator, "jarvis_graph"), "jarvis_graph missing from graph_orchestrator"
         assert hasattr(graph_server, "app"), "FastAPI app missing from graph_server"
@@ -59,7 +59,7 @@ def run_tests():
         assert hasattr(local_engine, "LocalEngine"), "LocalEngine missing from local_engine"
         assert hasattr(logger_service, "log_activity"), "log_activity missing from logger_service"
         assert hasattr(profile_vault, "get_user_profile"), "get_user_profile missing from profile_vault"
-        assert hasattr(voice_manager, "list_available_voices"), "list_available_voices missing from voice_manager"
+        assert hasattr(execution_bridge, "get_bridge"), "get_bridge missing from execution_bridge"
         assert hasattr(model_router, "UniversalModelRouter"), "UniversalModelRouter missing from model_router"
     runner.run_case("Import Graph: Zero circular import deadlocks across all subsystems", test_import_graph_resolution)
 

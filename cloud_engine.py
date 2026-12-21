@@ -4,13 +4,12 @@ import mss
 import io
 import base64
 from PIL import Image
-from openai import OpenAI
 from ddgs import DDGS
 
 from apscheduler.schedulers.background import BackgroundScheduler
 import atexit
-from logger_service import log_tool_execution, log_security
-from profile_vault import get_user_profile, is_profile_configured, prompt_profile_gui
+from logger_service import log_security
+from profile_vault import get_user_profile, prompt_profile_gui
 scheduler = BackgroundScheduler()
 scheduler.start()
 atexit.register(lambda: scheduler.shutdown(wait=False))  # NEW-02: clean teardown on SIGTERM
@@ -22,7 +21,7 @@ def _cleanup_media(max_age_hours: int = 24):
     if not _os.path.isdir(media_dir):
         return
     cutoff = _t.time() - (max_age_hours * 3600)
-    patterns = ["*.png", "*.jpg", "*.jpeg"]
+    patterns = ["*.png", "*.jpg", "*.jpeg", "*.mp3", "*.wav"]
     removed = 0
     for pat in patterns:
         for f in glob.glob(_os.path.join(media_dir, pat)):
@@ -194,14 +193,13 @@ class CloudEngine:
         
     def load_memory(self):
         import sqlite3
+        from contextlib import closing
         self.db_path = os.path.join(os.path.dirname(__file__), "memory.db")
         try:
-            conn = sqlite3.connect(self.db_path)
-            c = conn.cursor()
-            c.execute('CREATE TABLE IF NOT EXISTS chat_history (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT, content TEXT)')
-            c.execute('SELECT role, content FROM chat_history ORDER BY id DESC LIMIT 40')
-            rows = c.fetchall()
-            conn.close()
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                with conn:
+                    conn.execute('CREATE TABLE IF NOT EXISTS chat_history (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT, content TEXT)')
+                    rows = conn.execute('SELECT role, content FROM chat_history ORDER BY id DESC LIMIT 40').fetchall()
             return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
         except Exception as e:
             print("SQLite Memory Error:", e)
@@ -209,14 +207,15 @@ class CloudEngine:
 
     def save_memory(self):
         import sqlite3
+        from contextlib import closing
         try:
-            conn = sqlite3.connect(self.db_path)
-            c = conn.cursor()
-            c.execute('DELETE FROM chat_history')
-            for msg in self.chat_history[-40:]:
-                c.execute('INSERT INTO chat_history (role, content) VALUES (?, ?)', (msg['role'], msg['content']))
-            conn.commit()
-            conn.close()
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                with conn:
+                    conn.execute('DELETE FROM chat_history')
+                    conn.executemany(
+                        'INSERT INTO chat_history (role, content) VALUES (?, ?)',
+                        [(msg['role'], msg['content']) for msg in self.chat_history[-40:]]
+                    )
         except Exception as e:
             print("SQLite Memory Error:", e)
         

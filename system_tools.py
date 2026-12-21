@@ -1,35 +1,47 @@
 import os
+import time
 import winreg
 from pathlib import Path
 import glob
 import subprocess
 
+_START_APPS_CACHE: dict[str, str] = {}
+_START_APPS_TS: float = 0.0
+_START_APPS_TTL: float = 600.0  # 10 min cache avoids spawning PowerShell on every lookup
+
+def _get_start_apps() -> dict[str, str]:
+    global _START_APPS_CACHE, _START_APPS_TS
+    now = time.time()
+    if _START_APPS_CACHE and (now - _START_APPS_TS) < _START_APPS_TTL:
+        return _START_APPS_CACHE
+    cmd = 'powershell -NoProfile -Command "$apps = Get-StartApps; foreach ($app in $apps) { Write-Output ($app.Name + \"|\" + $app.AppID) }"'
+    res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=15)
+    apps_dict = {}
+    if res.stdout:
+        for line in res.stdout.strip().split('\n'):
+            if '|' in line:
+                name, appid = line.split('|', 1)
+                apps_dict[name.strip().lower()] = appid.strip()
+    if apps_dict:
+        _START_APPS_CACHE = apps_dict
+        _START_APPS_TS = now
+    return apps_dict
+
 def find_and_launch_app(app_name: str) -> bool:
     """Scans the Windows Start Menu and Desktop for the requested app shortcut and launches it."""
     app_name_lower = app_name.lower().strip()
     
-    # 1. Try Windows UWP AppID Search with FUZZY TYPO MATCHING!
+    # 1. Try Windows UWP AppID Search with FUZZY TYPO MATCHING (cached)!
     try:
-        import subprocess
         import difflib
-        cmd = 'powershell -NoProfile -Command "$apps = Get-StartApps; foreach ($app in $apps) { Write-Output ($app.Name + \"|\" + $app.AppID) }"'
-        res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-        
-        if res.stdout:
-            apps_dict = {}
-            for line in res.stdout.strip().split('\n'):
-                if '|' in line:
-                    name, appid = line.split('|', 1)
-                    apps_dict[name.strip().lower()] = appid.strip()
-            
-            # Use Difflib to find the closest installed app to what the user typed!
+        apps_dict = _get_start_apps()
+        if apps_dict:
             matches = difflib.get_close_matches(app_name_lower, apps_dict.keys(), n=1, cutoff=0.5)
             if matches:
-                matched_name = matches[0]
-                target_appid = apps_dict[matched_name]
+                target_appid = apps_dict[matches[0]]
                 subprocess.Popen(f'explorer shell:AppsFolder\\{target_appid}', shell=True)
                 return True
-    except Exception as e:
+    except Exception:
         pass
     
     # 2. Common Start Menu & Desktop shortcut paths (Legacy apps)

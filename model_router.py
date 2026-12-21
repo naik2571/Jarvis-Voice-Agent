@@ -5,7 +5,6 @@ OpenRouter/Claude, and Local Ollama with automatic rate-limit (429) & error fail
 """
 
 import os
-import time
 from typing import List, Dict, Any, Optional
 from openai import OpenAI
 from logger_service import log_activity
@@ -114,14 +113,36 @@ class UniversalModelRouter:
             if backup_tier:
                 self.tiers.append(backup_tier)
 
-        # ── 3. TIER 3: LOCAL CIRCUIT BREAKER (OLLAMA) ─────────────────────────
+        # ── 2b. OPTIONAL SECONDARY CLOUD BACKUP (e.g. OpenRouter) ────────────
+        backup2_provider = os.environ.get("BACKUP2_PROVIDER")
+        backup2_model = os.environ.get("BACKUP2_MODEL")
+
+        if not backup2_provider and yaml_config:
+            backup2_provider = yaml_config.get("tiers", {}).get("backup2", {}).get("provider")
+            backup2_model = yaml_config.get("tiers", {}).get("backup2", {}).get("model")
+
+        # Auto-enable OpenRouter as secondary backup if key is present and not already used
+        if not backup2_provider and os.environ.get("OPENROUTER_API_KEY"):
+            if "openrouter" not in (primary_provider, backup_provider):
+                backup2_provider = "openrouter"
+
+        if (
+            backup2_provider
+            and backup2_provider != "none"
+            and backup2_provider not in (primary_provider, backup_provider)
+        ):
+            backup2_tier = self._build_tier("Tier 3: Secondary Backup", backup2_provider, backup2_model)
+            if backup2_tier:
+                self.tiers.append(backup2_tier)
+
+        # ── 3. LOCAL CIRCUIT BREAKER (OLLAMA) ─────────────────────────────────
         # Always available as offline safety net unless primary is already ollama
         if primary_provider != "ollama":
             ollama_base = os.environ.get("OLLAMA_API_BASE", "http://localhost:11434")
             ollama_model = os.environ.get("OLLAMA_MODEL", "llama3.2:1b")
             base_v1 = f"{ollama_base.rstrip('/')}/v1"
             self.tiers.append({
-                "tier_name": "Tier 3: Local Hardware",
+                "tier_name": f"Tier {len(self.tiers) + 1}: Local Hardware",
                 "provider": "ollama",
                 "display_name": "Local Ollama",
                 "model": ollama_model,

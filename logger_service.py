@@ -5,10 +5,8 @@ and system lifecycle events into a persistent rotating log file.
 """
 import os
 import sys
-import time
 import logging
 from logging.handlers import RotatingFileHandler
-from datetime import datetime
 
 def _get_log_dir():
     if getattr(sys, "frozen", False):
