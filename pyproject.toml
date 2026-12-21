@@ -15,6 +15,9 @@ jarvis = "cli:main"
 py-modules = [
     "cli",
     "execution_bridge",
+    "plan_compiler",
+    "taskflow_bridge",
+    "win32_job",
     "voice_input",
     "graph_main",
     "graph_server",

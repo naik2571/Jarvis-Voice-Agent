@@ -147,6 +147,32 @@ def nlp_router(state: AgentState):
         else:
             return {"intent_action": "NATIVE_OPEN", "intent_target": app_name, "is_dangerous": False}
 
+    # 1a. Strict opt-in TaskFlow delegation — NEVER runs unless user explicitly specifies 'taskflow'
+    from taskflow_bridge import is_explicit_taskflow_request
+    is_tf, tf_prompt = is_explicit_taskflow_request(state["command"])
+    if is_tf:
+        return {"intent_action": "TASKFLOW_EXEC", "intent_target": tf_prompt, "is_dangerous": False}
+
+    # 1b. Coding-task offload to Antigravity CLI (agy.exe) — preserves LLM API tokens & context limits
+    coding_prefixes = ("/code ", "code:", "coding:", "agy:")
+    coding_keywords = (
+        "write a script", "write script", "write code", "write a python", "python script",
+        "python code", "build a script", "fix this bug", "fix bug",
+        "fix the bug", "debug this", "refactor ", "unit test", "write tests",
+        "review code", "code review", "create a function", "implement ",
+        "build an app", "create a python", "in python", "in javascript", "in typescript",
+        "in rust", "in c#", "patch the", "edit the file",
+    )
+    if cmd_lower.startswith(coding_prefixes) or any(k in cmd_lower for k in coding_keywords):
+        clean_prompt = cmd_lower
+        for pfx in coding_prefixes:
+            if cmd_lower.startswith(pfx):
+                clean_prompt = state["command"][len(pfx):].strip()
+                break
+        else:
+            clean_prompt = state["command"].strip()
+        return {"intent_action": "AGY_CODING", "intent_target": clean_prompt, "is_dangerous": False}
+
     # 2. Semantic Classifier Tier (FastEmbed)
     hardcoded_intents = ["turn up the volume", "mute the sound", "shut down", "open browser", "open terminal"]
     try:
@@ -279,6 +305,52 @@ def native_executor(state: AgentState):
             print(f"[NATIVE_MACRO] Error: {e}")
         response = f"[EN] Executed shortcut for {target}."
 
+    elif action == "TASKFLOW_EXEC":
+        import json
+        from taskflow_bridge import compile_remote, abort_remote, get_status
+        tf_cmd = (target or "").strip()
+        if not tf_cmd or tf_cmd.lower() == "status":
+            res = get_status()
+            response = json.dumps(res, indent=2) if res.get("ok", True) and not res.get("error") else res.get("error", str(res))
+        elif tf_cmd.lower() == "abort":
+            res = abort_remote()
+            response = res.get("error") or f"[EN] TaskFlow abort sent: {res}"
+        else:
+            mode = "Staging" if state.get("safe_mode", False) else "Staging"
+            res = compile_remote(tf_cmd, mode=mode)
+            if res.get("offline") or res.get("error"):
+                response = f"[EN] {res.get('error')}"
+            else:
+                steps = res.get("steps") or []
+                response = (
+                    f"[EN] TaskFlow compiled {len(steps)} step(s) in {res.get('mode', mode)} mode "
+                    f"(plan_id={res.get('planId', 'n/a')}). Use 'jarvis taskflow' to review & execute."
+                )
+
+    elif action == "AGY_CODING":
+        import shutil
+        agy_path = shutil.which("agy") or os.path.join(
+            os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe"
+        )
+        if not os.path.exists(agy_path):
+            response = "[EN] Antigravity CLI (agy.exe) was not found. Falling back is disabled to save your API tokens."
+        else:
+            mode = "plan" if state.get("safe_mode", False) else "accept-edits"
+            try:
+                from win32_job import run_in_job
+                rc, stdout, stderr, timed_out = run_in_job(
+                    [agy_path, "-p", target, "--mode", mode, "--output-format", "text"],
+                    timeout_sec=300,
+                    max_ram_mb=1536,
+                )
+                if timed_out:
+                    response = "[EN] Antigravity CLI timed out after 5 minutes (job tree terminated)."
+                else:
+                    out = (stdout or stderr or "").strip()
+                    response = out if out else f"[EN] Antigravity CLI finished (exit {rc})."
+            except Exception as e:
+                response = f"[EN] Antigravity CLI error: {e}"
+
     elif action == "TERMINATE":
         response = "Shutting down the Smart Remote server. Goodbye sir."
         def kill():
@@ -407,7 +479,7 @@ def route_after_nlp(state: AgentState):
         return "requires_approval_node"
 
     action = state.get("intent_action")
-    if action in ["NATIVE_OPEN", "NATIVE_VOLUME", "NATIVE_MACRO"]:
+    if action in ["NATIVE_OPEN", "NATIVE_VOLUME", "NATIVE_MACRO", "AGY_CODING", "TASKFLOW_EXEC"]:
         return "native_executor"
     elif action == "CLOUD_BRAIN":
         return "cloud_safety_check"    # ARCH-01: all cloud commands pass through safety gate
@@ -473,7 +545,17 @@ if _USE_SQLITE_SAVER:
     _ckpt_conn = _sqlite3.connect(_db_path, check_same_thread=False)
     _atexit.register(_ckpt_conn.close)
     memory = SqliteSaver(_ckpt_conn)   # P5/LEAK-03: off-heap checkpoints (v3+ compatible)
-    print("[SYSTEM] LangGraph using SqliteSaver — checkpoints stored in jarvis_checkpoints.db")
+    try:
+        # Retention policy: keep only the latest 200 checkpoints so jarvis_checkpoints.db stays bounded
+        _ckpt_conn.execute(
+            "DELETE FROM checkpoints WHERE rowid NOT IN ("
+            "  SELECT rowid FROM checkpoints ORDER BY rowid DESC LIMIT 200"
+            ")"
+        )
+        _ckpt_conn.commit()
+    except Exception:
+        pass
+    print("[SYSTEM] LangGraph using SqliteSaver — checkpoints stored in jarvis_checkpoints.db (retention: last 200)")
 else:
     memory = MemorySaver()
     print("[SYSTEM] LangGraph using MemorySaver (SqliteSaver not available in this version)")

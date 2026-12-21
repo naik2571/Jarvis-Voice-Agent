@@ -31,14 +31,14 @@ def find_and_launch_app(app_name: str) -> bool:
     """Scans the Windows Start Menu and Desktop for the requested app shortcut and launches it."""
     app_name_lower = app_name.lower().strip()
     
-    # 1. Try Windows UWP AppID Search with FUZZY TYPO MATCHING (cached)!
+    # 1. Try Windows UWP AppID Search with Damerau-Levenshtein FUZZY TYPO MATCHING (cached)!
     try:
-        import difflib
+        from plan_compiler import fuzzy_match
         apps_dict = _get_start_apps()
         if apps_dict:
-            matches = difflib.get_close_matches(app_name_lower, apps_dict.keys(), n=1, cutoff=0.5)
-            if matches:
-                target_appid = apps_dict[matches[0]]
+            matched_name, score = fuzzy_match(app_name_lower, list(apps_dict.keys()), min_similarity=0.55)
+            if matched_name and score >= 0.55:
+                target_appid = apps_dict[matched_name]
                 subprocess.Popen(f'explorer shell:AppsFolder\\{target_appid}', shell=True)
                 return True
     except Exception:

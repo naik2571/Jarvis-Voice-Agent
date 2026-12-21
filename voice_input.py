@@ -1,14 +1,15 @@
 """
-voice_input.py — Opt-in Local PC Voice Activity Detection (VAD) & Speech-to-Text
+voice_input.py — Opt-in Local PC Wake Word (openwakeword), VAD, 15s Continuous Chat & STT
 
 Zero idle overhead: only imported when the user runs `jarvis voice`.
 Features:
+  - Dedicated low-CPU wake word ('Hey Jarvis') via openwakeword (Option B)
+  - 15-second continuous follow-up conversation window after each Jarvis reply
+  - TTS Echo Gate: pauses mic/VAD during speak() + 0.4s tail buffer
+  - Instant stop words ('stop', 'cancel', 'never mind') -> bridge.cancel_active()
   - Adaptive RMS/energy VAD (pure numpy — works out of the box with sounddevice)
-  - Optional webrtcvad support if installed
-  - Pluggable STT backends:
-      1. faster-whisper (local offline, if installed)
-      2. Gemini multimodal audio transcription (if GEMINI_API_KEY + google-genai available)
-  - Feeds transcribed commands straight into Jarvis ExecutionBridge (Exclusive FIFO lane)
+  - Pluggable STT backends: faster-whisper (local offline) or Gemini audio fallback
+  - Safe fallback to transcript-prefix wake check if openwakeword model isn't available
 """
 from collections import deque
 import io
@@ -18,6 +19,99 @@ import wave
 from typing import Optional
 
 import numpy as np
+
+STOP_WORDS = {"stop", "cancel", "never mind", "nevermind", "jarvis stop", "be quiet"}
+WAKE_PHRASES = ("hey jarvis", "hi jarvis", "ok jarvis", "okay jarvis", "jarvis")
+
+
+class ConversationStateMachine:
+    """Tracks wake-word standby, 15s continuous follow-up window, and TTS echo gate."""
+
+    def __init__(self, followup_window_s: float = 15.0, echo_tail_s: float = 0.4):
+        self.followup_window_s = float(followup_window_s)
+        self.echo_tail_s = float(echo_tail_s)
+        self._active_until: float = 0.0
+        self._muted_until: float = 0.0
+        self._speaking: bool = False
+
+    def wake(self, now: Optional[float] = None) -> None:
+        t = time.monotonic() if now is None else now
+        self._active_until = t + self.followup_window_s
+
+    def extend_after_reply(self, now: Optional[float] = None) -> None:
+        """Reset the 15s follow-up window right after Jarvis finishes replying."""
+        self.wake(now=now)
+
+    def sleep(self) -> None:
+        self._active_until = 0.0
+
+    def is_awake(self, now: Optional[float] = None) -> bool:
+        t = time.monotonic() if now is None else now
+        return t < self._active_until
+
+    def begin_speaking(self) -> None:
+        self._speaking = True
+
+    def end_speaking(self, now: Optional[float] = None) -> None:
+        t = time.monotonic() if now is None else now
+        self._speaking = False
+        self._muted_until = t + self.echo_tail_s
+
+    def is_echo_muted(self, now: Optional[float] = None) -> bool:
+        if self._speaking:
+            return True
+        t = time.monotonic() if now is None else now
+        return t < self._muted_until
+
+
+def strip_wake_prefix(text: str) -> tuple[bool, str]:
+    """Fallback transcript-based wake check if openwakeword isn't active."""
+    s = (text or "").strip()
+    low = s.lower()
+    for p in WAKE_PHRASES:
+        if low == p:
+            return True, ""
+        if low.startswith(p + " ") or low.startswith(p + ","):
+            return True, s[len(p):].lstrip(" ,:.-").strip()
+    return False, s
+
+
+class OpenWakeWordDetector:
+    """Thin wrapper around openwakeword for ultra-low-CPU 'Hey Jarvis' detection."""
+
+    def __init__(self, threshold: float = 0.5):
+        self.threshold = threshold
+        self.available = False
+        self._model = None
+        try:
+            from openwakeword.model import Model
+            try:
+                self._model = Model(wakeword_models=["hey_jarvis"], inference_framework="onnx")
+            except Exception:
+                self._model = Model(inference_framework="onnx")
+            self.available = True
+        except Exception as e:
+            print(f"[VOICE] openwakeword unavailable ({e}); using transcript wake-word fallback.")
+
+    def detect(self, frame_float32: np.ndarray) -> bool:
+        if not self.available or self._model is None or frame_float32.size == 0:
+            return False
+        int16 = (np.clip(frame_float32, -1.0, 1.0) * 32767.0).astype(np.int16)
+        preds = self._model.predict(int16)
+        if not isinstance(preds, dict):
+            return False
+        for name, score in preds.items():
+            if "jarvis" in name.lower() and float(score) >= self.threshold:
+                self.reset()
+                return True
+        return False
+
+    def reset(self) -> None:
+        if self._model is not None and hasattr(self._model, "reset"):
+            try:
+                self._model.reset()
+            except Exception:
+                pass
 
 
 class EnergyVAD:
@@ -54,7 +148,6 @@ class EnergyVAD:
         return float(np.sqrt(np.mean(f * f)))
 
     def calibrate(self, noise_frames: list[np.ndarray], multiplier: float = 2.5, floor: float = 0.012) -> float:
-        """Set threshold above measured room noise floor."""
         if not noise_frames:
             return self.threshold
         rms_vals = [self.frame_rms(f) for f in noise_frames]
@@ -70,10 +163,6 @@ class EnergyVAD:
         self._voiced_count = 0
 
     def process_frame(self, frame: np.ndarray) -> Optional[np.ndarray]:
-        """
-        Feed one audio frame (float32, mono, range [-1, 1]).
-        Returns a complete utterance array when speech ends, else None.
-        """
         energy = self.frame_rms(frame)
         is_voiced = energy >= self.threshold
 
@@ -104,7 +193,6 @@ class EnergyVAD:
 
 
 def pcm_float_to_wav_bytes(audio: np.ndarray, sample_rate: int = 16000) -> bytes:
-    """Convert mono float32 audio [-1, 1] into 16-bit PCM WAV bytes in memory."""
     clipped = np.clip(audio, -1.0, 1.0)
     int16 = (clipped * 32767.0).astype(np.int16)
     buf = io.BytesIO()
@@ -132,7 +220,6 @@ def _detect_stt_backend() -> str:
 
 
 def transcribe_audio(audio: np.ndarray, sample_rate: int = 16000, backend: Optional[str] = None) -> str:
-    """Transcribe a mono float32 utterance using faster-whisper or Gemini."""
     chosen = backend or _detect_stt_backend()
     if chosen == "faster-whisper":
         from faster_whisper import WhisperModel
@@ -167,9 +254,12 @@ def listen_loop(
     thread_id: str = "voice_default",
     calibrate_s: float = 0.8,
     speak: bool = False,
+    wake: bool = False,
+    followup_window_s: float = 15.0,
 ):
-    """Capture mic audio via sounddevice, run EnergyVAD, transcribe, and execute through ExecutionBridge."""
+    """Capture mic audio, optionally gate with openwakeword + 15s continuous window + echo gate."""
     import sounddevice as sd
+    from execution_bridge import get_bridge
     from graph_orchestrator import jarvis_graph, local_engine, cloud_engine
     from cli import _run_command, _expand_alias
 
@@ -189,7 +279,17 @@ def listen_loop(
         return
 
     vad = EnergyVAD()
-    print(f"[VOICE] STT backend: {backend} | sample_rate={vad.sample_rate}Hz | Ctrl+C to stop.")
+    csm = ConversationStateMachine(followup_window_s=followup_window_s, echo_tail_s=0.4)
+    oww = OpenWakeWordDetector() if wake else None
+    bridge = get_bridge()
+
+    if not wake:
+        csm.wake()  # Always-listening mode when --wake is off
+
+    print(
+        f"[VOICE] STT={backend} | wake={'openwakeword' if (oww and oww.available) else ('transcript' if wake else 'off')} "
+        f"| followup={followup_window_s:.0f}s | speak={speak} | Ctrl+C to stop."
+    )
 
     if calibrate_s > 0:
         print(f"[VOICE] Calibrating room noise floor ({calibrate_s:.1f}s)...")
@@ -199,26 +299,72 @@ def listen_loop(
         mono = np.squeeze(noise)
         frames = [mono[i : i + vad.frame_samples] for i in range(0, len(mono) - vad.frame_samples + 1, vad.frame_samples)]
         thresh = vad.calibrate(frames)
-        print(f"[VOICE] Ready (VAD threshold={thresh:.4f}). Speak now...")
+        print(f"[VOICE] Ready (VAD threshold={thresh:.4f})." + (" Say 'Hey Jarvis'..." if wake else " Speak now..."))
 
     with sd.InputStream(samplerate=vad.sample_rate, channels=1, dtype="float32", blocksize=vad.frame_samples) as stream:
         while True:
             try:
                 block, _ = stream.read(vad.frame_samples)
-                utterance = vad.process_frame(np.squeeze(block))
+                frame = np.squeeze(block)
+
+                # TTS Echo Gate: ignore speaker output + 0.4s tail
+                if csm.is_echo_muted():
+                    vad.reset()
+                    continue
+
+                # Standby wake-word gate when --wake is enabled and 15s window expired
+                if wake and oww and oww.available and not csm.is_awake():
+                    if oww.detect(frame):
+                        csm.wake()
+                        vad.reset()
+                        print(f"[VOICE] Wake word detected! Listening ({followup_window_s:.0f}s window)...")
+                    continue
+
+                utterance = vad.process_frame(frame)
                 if utterance is None:
                     continue
+
                 print("[VOICE] Speech detected — transcribing...")
                 t0 = time.perf_counter()
                 text = transcribe_audio(utterance, sample_rate=vad.sample_rate, backend=backend)
                 dt = (time.perf_counter() - t0) * 1000
                 if not text:
                     continue
+
+                # Transcript fallback if openwakeword unavailable
+                if wake and (not oww or not oww.available) and not csm.is_awake():
+                    matched, rest = strip_wake_prefix(text)
+                    if not matched:
+                        continue
+                    csm.wake()
+                    text = rest
+                    if not text:
+                        print(f"[VOICE] Listening ({followup_window_s:.0f}s window)...")
+                        continue
+
                 print(f"[VOICE] Heard ({dt:.0f}ms): {text}")
+                low = text.lower().strip(" .!?")
+                if low in STOP_WORDS:
+                    bridge.cancel_active()
+                    csm.sleep()
+                    print("[VOICE] Cancelled active task and returned to standby.")
+                    continue
+
                 cmd = _expand_alias(text)
                 reply = _run_command(jarvis_graph, cmd, thread_id=thread_id, safe_mode=safe_mode)
+
                 if tts_orch and reply:
-                    tts_orch.speak(reply)
+                    csm.begin_speaking()
+                    try:
+                        tts_orch.speak(reply)
+                    finally:
+                        csm.end_speaking()
+
+                if wake:
+                    csm.extend_after_reply()
+                else:
+                    csm.wake()
+
                 if once:
                     return
             except KeyboardInterrupt:

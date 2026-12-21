@@ -25,6 +25,8 @@ pyperclip
 uiautomation
 pygame
 sounddevice
+openwakeword
+faster-whisper
 piper-tts
 edge-tts
 pyngrok

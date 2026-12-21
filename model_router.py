@@ -272,6 +272,9 @@ class UniversalModelRouter:
                         call_kwargs["tools"] = tools
                         if "tool_choice" not in call_kwargs:
                             call_kwargs["tool_choice"] = "auto"
+                    # Reasoning models (e.g. NVIDIA Nemotron) need higher max_tokens so thinking doesn't starve visible output
+                    if provider == "nvidia" and "nemotron" in model.lower():
+                        call_kwargs["max_tokens"] = max(int(call_kwargs.get("max_tokens") or 1024), 1024)
 
                 # Log dispatch
                 if idx > 0:

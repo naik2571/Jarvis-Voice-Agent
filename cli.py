@@ -11,7 +11,10 @@ Usage:
   jarvis --thread work                Named persistent SqliteSaver session
   jarvis web                          Start local FastAPI web app (127.0.0.1:8000)
   jarvis mobile                       Start full remote/mobile server (graph_main.py)
-  jarvis voice [--once] [--speak]     Start local PC mic listener (VAD + STT)
+  jarvis voice [--once] [--speak] [--wake]  Start local PC mic (VAD + openwakeword)
+  jarvis code "<prompt>"              Offload coding task to Antigravity CLI (agy.exe)
+  jarvis plan "<prompt>"              Preview safe JSON TaskPlan without executing
+  jarvis taskflow "<prompt>"          Opt-in: compile/run via TaskFlow daemon (port 7410)
   jarvis setup                        Launch setup_wizard.py
   jarvis status                       Show RAM, model config, DB, and bridge state
   jarvis logs [n]                     Show last n activity log entries
@@ -69,7 +72,10 @@ def _print_help():
         "  jarvis \"<cmd>\"                 Run a single command\n"
         "  jarvis web [--port 8000]       Start local FastAPI web app\n"
         "  jarvis mobile                  Start remote/mobile server (IP monitor + ngrok)\n"
-        "  jarvis voice [--once] [--speak] Start local PC mic VAD + STT listener\n"
+        "  jarvis voice [--once] [--speak] [--wake]  PC mic VAD + openwakeword (15s window)\n"
+        "  jarvis code \"<prompt>\"         Offload coding task to Antigravity CLI (0 API tokens)\n"
+        "  jarvis plan \"<prompt>\"         Preview safe JSON TaskPlan (no execution)\n"
+        "  jarvis taskflow \"<prompt>\"     Opt-in: TaskFlow daemon (status | abort | prompt)\n"
         "  jarvis setup                   Run setup wizard\n"
         "  jarvis status                  Show RAM, DB, provider, and bridge state\n"
         "  jarvis logs [n]                Show last n log lines (default 15)\n"
@@ -276,6 +282,7 @@ def main():
     parser.add_argument("--concurrent", action="store_true", help="Run on opt-in parallel bridge lane")
     parser.add_argument("--once", action="store_true", help="Capture a single utterance in 'jarvis voice'")
     parser.add_argument("--speak", action="store_true", help="Speak replies aloud in 'jarvis voice'")
+    parser.add_argument("--wake", action="store_true", help="Require 'Hey Jarvis' wake word (openwakeword + 15s window)")
     parser.add_argument("--port", type=int, default=8000, help="Port for 'jarvis web'")
     parser.add_argument("--host", default="127.0.0.1", help="Host for 'jarvis web'")
     ns = parser.parse_args()
@@ -293,9 +300,55 @@ def main():
         if sub == "mobile":
             _launch_mobile()
             return
+        if sub == "taskflow":
+            from taskflow_bridge import abort_remote, compile_remote, execute_remote, get_status
+            arg_str = " ".join(rest).strip()
+            if not arg_str or arg_str.lower() == "status":
+                print(json.dumps(get_status(), indent=2))
+                return
+            if arg_str.lower() == "abort":
+                print(json.dumps(abort_remote(), indent=2))
+                return
+            mode = "Staging" if ns.safe else "Autopilot"
+            compiled = compile_remote(arg_str, mode=mode)
+            if compiled.get("error"):
+                print(f"[TASKFLOW] {compiled['error']}")
+                return
+            print(json.dumps(compiled, indent=2))
+            if ns.as_json:
+                return
+            ans = input("Execute this TaskFlow plan now? [y/N]: ").strip().lower()
+            if ans in ("y", "yes"):
+                print(json.dumps(execute_remote(compiled), indent=2))
+            else:
+                print("[TASKFLOW] Cancelled.")
+            return
+        if sub == "plan":
+            from plan_compiler import compile_plan
+            prompt = " ".join(rest).strip()
+            mode = "Staging" if ns.safe else "Autopilot"
+            plan = compile_plan(prompt, mode=mode)
+            print(plan.model_dump_json(indent=2))
+            return
+        if sub == "code":
+            import shutil
+            agy_path = shutil.which("agy") or os.path.join(
+                os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe"
+            )
+            prompt = " ".join(rest).strip()
+            if not prompt:
+                print("Usage: jarvis code \"<coding task>\"")
+                return
+            if not os.path.exists(agy_path):
+                print("[ERROR] Antigravity CLI (agy.exe) not found.")
+                return
+            mode = "plan" if ns.safe else "accept-edits"
+            print(f"[AGY] Delegating coding task (mode={mode}, 0 API tokens used)...")
+            subprocess.run([agy_path, "-p", prompt, "--mode", mode], shell=False)
+            return
         if sub == "voice":
             from voice_input import listen_loop
-            listen_loop(once=ns.once, safe_mode=ns.safe, thread_id=ns.thread, speak=ns.speak)
+            listen_loop(once=ns.once, safe_mode=ns.safe, thread_id=ns.thread, speak=ns.speak, wake=ns.wake)
             return
         if sub == "setup":
             _launch_setup()
