@@ -44,6 +44,7 @@ _CLOUD_DANGEROUS_KEYWORDS = {
     "uninstall", "write file", "modify file", "edit file", "update file",
     "create file", "run script", "run code", "run sandboxed", "run test",
     "launch server", "start server", "dev server",
+    "install ", "download ", "pip install", "playwright", "dependency",
 }
 
 # ---------------------------------------------------------------------------
@@ -110,11 +111,40 @@ def _get_fastembed_similarity(cmd, intents):
 
     return best_match, best_score
 
+_LAST_VOLUME_TS = 0.0
+_VOLUME_CONTEXT_WINDOW_S = 60.0
+
+def _mark_volume_context():
+    global _LAST_VOLUME_TS
+    import time
+    _LAST_VOLUME_TS = time.monotonic()
+
+def _in_volume_context() -> bool:
+    import time
+    return _LAST_VOLUME_TS > 0.0 and (time.monotonic() - _LAST_VOLUME_TS) <= _VOLUME_CONTEXT_WINDOW_S
+
 def nlp_router(state: AgentState):
     cmd_lower = state["command"].lower().strip()
     
-    if cmd_lower in EXIT_COMMANDS:
-        return {"intent_action": "TERMINATE", "is_dangerous": True}
+    if cmd_lower in EXIT_COMMANDS or any(p in cmd_lower for p in ("close jarvis", "exit jarvis", "quit jarvis", "stop jarvis", "shut down jarvis", "shutdown jarvis")):
+        return {"intent_action": "TERMINATE", "intent_target": "Jarvis", "is_dangerous": True}
+
+    # 0. Instant (<1ms) local fast-path for lone wake-word bleed, date, time, and PC stats
+    _stripped = re.sub(r"[^a-z\s]", "", cmd_lower).strip()
+    if _stripped in (
+        "jarvis", "hey jarvis", "he jarvis", "hi jarvis", "ei jarvis",
+        "ok jarvis", "okay jarvis", "yo jarvis", "hello jarvis",
+    ):
+        return {"intent_action": "NATIVE_INFO", "intent_target": "greeting", "is_dangerous": False}
+    if any(p in cmd_lower for p in ("what time", "time right now", "current time", "what's the time", "whats the time")):
+        return {"intent_action": "NATIVE_INFO", "intent_target": "time", "is_dangerous": False}
+    if any(p in cmd_lower for p in ("what is the day", "what day is it", "today's date", "todays date", "what is the date", "current date")):
+        return {"intent_action": "NATIVE_INFO", "intent_target": "date", "is_dangerous": False}
+    if any(p in cmd_lower for p in ("state of my pc", "state of the pc", "status of my pc", "status of the pc", "pc status", "system status", "cpu usage", "ram usage", "my pc stats", "how is my pc", "how is the pc", "health of pc", "health of my pc", "health of the pc", "pc health", "system health", "computer health")):
+        return {"intent_action": "NATIVE_INFO", "intent_target": "pc_stats", "is_dangerous": False}
+    if any(p in cmd_lower for p in ("what is the volume", "what's the volume", "whats the volume", "current volume", "volume right now", "volume level")):
+        _mark_volume_context()
+        return {"intent_action": "NATIVE_INFO", "intent_target": "get_volume", "is_dangerous": False}
 
     # 1. Deterministic Fast-Path (Exact macros, volume, and app launches: <1ms latency)
     for key in MACRO_CMDS.keys():
@@ -122,17 +152,44 @@ def nlp_router(state: AgentState):
             return {"intent_action": "NATIVE_MACRO", "intent_target": key, "is_dangerous": False}
 
     if "volume" in cmd_lower:
-        import re
-        match = re.search(r'\d+', cmd_lower)
-        if match:
-            return {"intent_action": "NATIVE_VOLUME", "intent_target": match.group(), "is_dangerous": False}
+        # Prefer explicit target ("to 30", "make it 30", "at 30") over delta numbers ("down by 20")
+        target_match = re.search(r'(?:to|make\s+it|set\s+it\s+to|at)\s*(\d+)', cmd_lower)
+        if target_match:
+            _mark_volume_context()
+            return {"intent_action": "NATIVE_VOLUME", "intent_target": target_match.group(1), "is_dangerous": False}
+        nums = re.findall(r'\d+', cmd_lower)
+        if nums:
+            _mark_volume_context()
+            return {"intent_action": "NATIVE_VOLUME", "intent_target": nums[-1], "is_dangerous": False}
+
+    # Rolling 60s follow-up context for volume ("make it 60", "set it to 55", "change it to 30")
+    if _in_volume_context():
+        followup_match = re.match(
+            r'^(?:ok\s+|okay\s+)?(?:make\s+it|set\s+(?:it\s+)?to|change\s+(?:it\s+)?to|put\s+it\s+at|go\s+to)\s*(\d{1,3})\s*%?$',
+            cmd_lower.strip(" .!?"),
+        )
+        if followup_match:
+            _mark_volume_context()
+            return {"intent_action": "NATIVE_VOLUME", "intent_target": followup_match.group(1), "is_dangerous": False}
+
+    if cmd_lower.startswith("close ") or cmd_lower.startswith("quit "):
+        close_target = re.sub(r'[^a-zA-Z0-9 ]', '', cmd_lower.split(None, 1)[1]).strip()
+        # Strip articles Whisper adds ("close the note pad" -> "notepad")
+        for art in ("the ", "a ", "an ", "my "):
+            if close_target.startswith(art):
+                close_target = close_target[len(art):].strip()
+        if close_target in ("note pad", "notpad"):
+            close_target = "notepad"
+        if close_target and close_target not in ("jarvis", "this", "app", "window", "this window", "it", "that"):
+            return {"intent_action": "NATIVE_CLOSE", "intent_target": close_target, "is_dangerous": False}
+    if any(p in cmd_lower for p in ("close it", "close that")):
+        return {"intent_action": "NATIVE_MACRO", "intent_target": "close this window", "is_dangerous": False}
 
     is_open_cmd = False
     app_name = ""
     if cmd_lower.startswith("open ") or cmd_lower.startswith("launch "):
         is_open_cmd = True
         app_name = cmd_lower.replace("open ", "").replace("launch ", "").strip()
-        import re
         app_name = re.sub(r'[^a-zA-Z0-9 ]', '', app_name).strip()
 
     if is_open_cmd and app_name:
@@ -274,12 +331,21 @@ def native_executor(state: AgentState):
 
     elif action == "NATIVE_VOLUME":
         vol = max(0, min(100, int(target)))
+        vol_ok = False
+        actual_vol = None
         try:
             # Fast direct Windows Core Audio control via pycaw (~1ms vs 100 pyautogui keystrokes)
+            try:
+                import comtypes
+                comtypes.CoInitialize()
+            except Exception:
+                pass
             from pycaw.pycaw import AudioUtilities
             endpoint = AudioUtilities.GetSpeakers().EndpointVolume
             endpoint.SetMute(0, None)
             endpoint.SetMasterVolumeLevelScalar(vol / 100.0, None)
+            actual_vol = round(endpoint.GetMasterVolumeLevelScalar() * 100)
+            vol_ok = True
         except Exception as pycaw_err:
             print(f"[NATIVE_VOLUME] pycaw fallback ({pycaw_err})")
             try:
@@ -288,9 +354,14 @@ def native_executor(state: AgentState):
                 pyautogui.press('volumemute'); pyautogui.press('volumemute')
                 for _ in range(50): pyautogui.press('volumedown')
                 for _ in range(vol // 2): pyautogui.press('volumeup')
+                vol_ok = True
+                actual_vol = vol
             except Exception as e:
                 print(f"[NATIVE_VOLUME] Error: {e}")
-        response = f"[EN] Volume set to {vol}%."
+        if vol_ok:
+            response = f"[EN] Volume set to {actual_vol}%."
+        else:
+            response = f"[EN] I failed to change the volume to {vol}%."
 
     elif action == "NATIVE_MACRO":
         action_tuple = MACRO_CMDS[target]
@@ -304,6 +375,74 @@ def native_executor(state: AgentState):
         except Exception as e:
             print(f"[NATIVE_MACRO] Error: {e}")
         response = f"[EN] Executed shortcut for {target}."
+
+    elif action == "NATIVE_CLOSE":
+        close_map = {
+            "notepad": "notepad.exe",
+            "chrome": "chrome.exe",
+            "google chrome": "chrome.exe",
+            "edge": "msedge.exe",
+            "calculator": "CalculatorApp.exe",
+            "calc": "CalculatorApp.exe",
+            "paint": "mspaint.exe",
+            "vs code": "Code.exe",
+            "vscode": "Code.exe",
+            "spotify": "Spotify.exe",
+            "task manager": "Taskmgr.exe",
+            "word": "WINWORD.EXE",
+            "excel": "EXCEL.EXE",
+            "powerpoint": "POWERPNT.EXE",
+            "cmd": "cmd.exe",
+            "terminal": "WindowsTerminal.exe",
+        }
+        exe_name = close_map.get(target.lower(), f"{target.replace(' ', '')}.exe")
+        try:
+            res = subprocess.run(
+                ["taskkill", "/IM", exe_name, "/F"],
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                response = f"[EN] Closed {target}."
+            else:
+                response = f"[EN] {target} is not currently running."
+        except Exception as e:
+            response = f"[EN] Could not close {target}: {e}"
+
+    elif action == "NATIVE_INFO":
+        from datetime import datetime
+        if target == "greeting":
+            response = "[EN] Yes, I'm listening!"
+        elif target == "time":
+            now = datetime.now()
+            response = f"[EN] It is {now.strftime('%I:%M %p')} on {now.strftime('%A, %B %d, %Y')}."
+        elif target == "date":
+            now = datetime.now()
+            response = f"[EN] Today is {now.strftime('%A, %B %d, %Y')}."
+        elif target == "get_volume":
+            try:
+                from pycaw.pycaw import AudioUtilities
+                vol = int(round(AudioUtilities.GetSpeakers().EndpointVolume.GetMasterVolumeLevelScalar() * 100))
+                response = f"[EN] Current volume is {vol}%."
+            except Exception as e:
+                response = f"[EN] Could not read volume: {e}"
+        elif target == "pc_stats":
+            try:
+                import psutil
+                cpu = psutil.cpu_percent(interval=0.1)
+                mem = psutil.virtual_memory()
+                disk = psutil.disk_usage(os.path.splitdrive(os.getcwd())[0] + os.sep)
+                response = (
+                    f"[EN] PC status: CPU {cpu:.1f}%, RAM {mem.percent:.1f}% "
+                    f"({mem.used/(1024**3):.1f}/{mem.total/(1024**3):.1f} GB), "
+                    f"Disk free {disk.free/(1024**3):.1f} GB."
+                )
+            except Exception as e:
+                response = f"[EN] Could not read PC stats: {e}"
+        else:
+            response = "[EN] I'm ready."
 
     elif action == "TASKFLOW_EXEC":
         import json
@@ -479,7 +618,7 @@ def route_after_nlp(state: AgentState):
         return "requires_approval_node"
 
     action = state.get("intent_action")
-    if action in ["NATIVE_OPEN", "NATIVE_VOLUME", "NATIVE_MACRO", "AGY_CODING", "TASKFLOW_EXEC"]:
+    if action in ["NATIVE_OPEN", "NATIVE_CLOSE", "NATIVE_VOLUME", "NATIVE_MACRO", "NATIVE_INFO", "AGY_CODING", "TASKFLOW_EXEC"]:
         return "native_executor"
     elif action == "CLOUD_BRAIN":
         return "cloud_safety_check"    # ARCH-01: all cloud commands pass through safety gate

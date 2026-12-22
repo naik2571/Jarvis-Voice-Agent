@@ -122,7 +122,7 @@ class EnergyVAD:
         sample_rate: int = 16000,
         frame_ms: int = 30,
         base_threshold: float = 0.015,
-        silence_hangover_s: float = 0.9,
+        silence_hangover_s: float = 2.0,
         min_speech_s: float = 0.3,
         max_utterance_s: float = 12.0,
         pre_roll_frames: int = 8,
@@ -219,12 +219,22 @@ def _detect_stt_backend() -> str:
     return "none"
 
 
+_WHISPER_MODEL = None
+
+def _get_whisper_model():
+    global _WHISPER_MODEL
+    if _WHISPER_MODEL is None:
+        from faster_whisper import WhisperModel
+        model_size = os.getenv("JARVIS_WHISPER_MODEL", "base")
+        print(f"[VOICE] Loading Whisper '{model_size}' model once (cached in RAM)...")
+        _WHISPER_MODEL = WhisperModel(model_size, device="cpu", compute_type="int8")
+    return _WHISPER_MODEL
+
+
 def transcribe_audio(audio: np.ndarray, sample_rate: int = 16000, backend: Optional[str] = None) -> str:
     chosen = backend or _detect_stt_backend()
     if chosen == "faster-whisper":
-        from faster_whisper import WhisperModel
-        model_size = os.getenv("JARVIS_WHISPER_MODEL", "base")
-        model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        model = _get_whisper_model()
         segments, _ = model.transcribe(audio.astype(np.float32), beam_size=1)
         return " ".join(s.text.strip() for s in segments).strip()
 
@@ -265,6 +275,7 @@ def listen_loop(
 
     tts_orch = None
     if speak:
+        os.environ["JARVIS_VOICE_MODE"] = "1"
         from orchestrator import HybridOrchestrator
         tts_orch = HybridOrchestrator(local_engine=local_engine, cloud_engine=cloud_engine, lazy_voice=True)
         tts_orch.play_on_laptop = True
@@ -278,6 +289,10 @@ def listen_loop(
         )
         return
 
+    # Pre-warm Whisper into RAM at startup (sits at 0% CPU until wake word triggers)
+    if backend == "faster-whisper":
+        _get_whisper_model()
+
     vad = EnergyVAD()
     csm = ConversationStateMachine(followup_window_s=followup_window_s, echo_tail_s=0.4)
     oww = OpenWakeWordDetector() if wake else None
@@ -285,6 +300,19 @@ def listen_loop(
 
     if not wake:
         csm.wake()  # Always-listening mode when --wake is off
+
+    # Auto-record full voice session activity when launched
+    def _vlog(category: str, message: str, level: str = "INFO"):
+        try:
+            from logger_service import log_activity
+            log_activity(category, message, level=level)
+        except Exception:
+            pass
+
+    _vlog(
+        "VOICE_SESSION",
+        f"STARTED | STT={backend} | wake={wake} | speak={speak} | followup={followup_window_s:.0f}s | silence_hangover=2.0s",
+    )
 
     print(
         f"[VOICE] STT={backend} | wake={'openwakeword' if (oww and oww.available) else ('transcript' if wake else 'off')} "
@@ -318,6 +346,7 @@ def listen_loop(
                         csm.wake()
                         vad.reset()
                         print(f"[VOICE] Wake word detected! Listening ({followup_window_s:.0f}s window)...")
+                        _vlog("VOICE_WAKE", f"Wake word detected (followup={followup_window_s:.0f}s)")
                     continue
 
                 utterance = vad.process_frame(frame)
@@ -343,20 +372,29 @@ def listen_loop(
                         continue
 
                 print(f"[VOICE] Heard ({dt:.0f}ms): {text}")
+                _vlog("VOICE_HEARD", f"({dt:.0f}ms) \"{text}\"")
                 low = text.lower().strip(" .!?")
                 if low in STOP_WORDS:
                     bridge.cancel_active()
                     csm.sleep()
                     print("[VOICE] Cancelled active task and returned to standby.")
+                    _vlog("VOICE_STOP", f"Stop word \"{low}\" — cancelled active task and returned to standby")
                     continue
 
                 cmd = _expand_alias(text)
+                t_cmd = time.perf_counter()
                 reply = _run_command(jarvis_graph, cmd, thread_id=thread_id, safe_mode=safe_mode)
+                dt_cmd = (time.perf_counter() - t_cmd) * 1000
+                reply_snippet = (reply or "")[:400].replace("\n", " ")
+                _vlog("VOICE_REPLY", f"({dt_cmd:.0f}ms) Cmd: \"{cmd}\" -> Reply: \"{reply_snippet}\"")
 
                 if tts_orch and reply:
                     csm.begin_speaking()
                     try:
                         tts_orch.speak(reply)
+                        _vlog("VOICE_TTS", f"Finished speaking ({len(reply)} chars)")
+                    except Exception as e:
+                        _vlog("VOICE_TTS", f"Error: {e}", level="ERROR")
                     finally:
                         csm.end_speaking()
 
@@ -369,4 +407,5 @@ def listen_loop(
                     return
             except KeyboardInterrupt:
                 print("\n[VOICE] Stopped.")
+                _vlog("VOICE_SESSION", "STOPPED (KeyboardInterrupt)")
                 return

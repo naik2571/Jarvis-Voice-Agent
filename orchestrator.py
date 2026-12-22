@@ -65,64 +65,119 @@ class HybridOrchestrator:
         elif text.startswith("[EN]"):
             text = text[4:].strip()
             
-        tts_text = text.replace('*', '').replace('#', '').replace('_', '').replace('', '')
+        import re as _re
+        tts_text = _re.sub(r"[*_#`~>]+", "", text)
+        tts_text = _re.sub(r"-{3,}", " ", tts_text)
+        tts_text = _re.sub(r"\s+", " ", tts_text).strip()
+        if not tts_text:
+            return ""
         
-        safe_print = f"JARVIS: {text}".encode('ascii', 'replace').decode('ascii')
-        print(safe_print)
+        if os.environ.get("JARVIS_VOICE_MODE") != "1":
+            safe_print = f"JARVIS: {text}".encode('ascii', 'replace').decode('ascii')
+            print(safe_print)
         
         import wave
+        os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
         import pygame
-        import subprocess
-        import socket
-        import os
         import time
-        
-        is_online = False
-        try:
-            socket.create_connection(("1.1.1.1", 53), timeout=1.0)
-            is_online = True
-        except OSError:
-            pass
-            
+
         media_dir = os.path.join(os.path.dirname(__file__), "media")
         os.makedirs(media_dir, exist_ok=True)
         filename = f"tts_{int(time.time())}"
         audio_file = os.path.join(media_dir, filename + ".mp3")
-        
-        if is_online:
+        tts_engine = os.environ.get("JARVIS_TTS_ENGINE", "piper").strip().lower()
+
+        def _synth_edge() -> bool:
             if is_secondary and getattr(self, 'sec_voice_online', None):
                 voice_name = self.sec_voice_online
             else:
                 voice_name = "en-IN-PrabhatNeural"
-
             try:
-                import sys
-                exe = sys.executable if not getattr(sys, 'frozen', False) else sys.executable
-                subprocess.run([exe, "-m", "edge_tts", "--voice", voice_name, "--text", tts_text, "--write-media", audio_file], check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                import asyncio
+                import edge_tts
+                tts_rate = os.environ.get("JARVIS_TTS_RATE", "+30%")  # 1.3x speed by default
+                async def _synth():
+                    await asyncio.wait_for(
+                        edge_tts.Communicate(tts_text, voice_name, rate=tts_rate).save(audio_file),
+                        timeout=10.0,
+                    )
+                asyncio.run(_synth())
+                return True
             except Exception as e:
-                print(f"Edge-TTS failed: {e}. Falling back to offline engine.")
-                is_online = False
-                
-        if not is_online:
-            self._ensure_voice_loaded(is_secondary=is_secondary)
-            audio_file = os.path.join(media_dir, filename + ".wav")
-            if is_secondary and getattr(self, 'sec_voice_offline', None):
-                with wave.open(audio_file, 'w') as f:
-                    f.setnchannels(1)
-                    f.setsampwidth(2)
-                    f.setframerate(self.sec_sample_rate)
-                    for chunk in self.sec_voice_offline.synthesize(tts_text):
-                        f.writeframes(chunk.audio_int16_bytes)
-            elif not is_secondary and getattr(self, 'voice', None):
-                with wave.open(audio_file, 'w') as f:
-                    f.setnchannels(1)
-                    f.setsampwidth(2)
-                    f.setframerate(self.sample_rate)
-                    for chunk in self.voice.synthesize(tts_text):
-                        f.writeframes(chunk.audio_int16_bytes)
-            else:
-                print("(Offline Voice module missing)")
+                print(f"Edge-TTS failed: {e}")
+                return False
+
+        is_online = False
+        if tts_engine == "edge":
+            if not _synth_edge():
                 return ""
+            is_online = True
+        else:
+            # Always try offline Piper first; fall back to Edge-TTS if unavailable or failing
+            self._ensure_voice_loaded(is_secondary=is_secondary)
+            active_voice = self.sec_voice_offline if is_secondary else self.voice
+            active_sr = self.sec_sample_rate if is_secondary else self.sample_rate
+            if active_voice is None:
+                print("(Offline Voice module missing — falling back to Edge-TTS)")
+                if not _synth_edge():
+                    return ""
+                is_online = True
+            else:
+                # Sentence-by-sentence streaming for instant first-word playback in CLI/voice mode
+                if not return_tag and getattr(self, 'play_on_laptop', True):
+                    import queue, threading
+                    sentences = [s.strip() for s in _re.split(r"(?<=[.!?])\s+|\n+", tts_text) if s.strip()]
+                    if len(sentences) > 1:
+                        q: queue.Queue = queue.Queue(maxsize=2)
+                        def _producer():
+                            for idx, sent in enumerate(sentences):
+                                p_file = os.path.join(media_dir, f"{filename}_s{idx}.wav")
+                                try:
+                                    with wave.open(p_file, 'w') as wf:
+                                        wf.setnchannels(1)
+                                        wf.setsampwidth(2)
+                                        wf.setframerate(active_sr)
+                                        for chunk in active_voice.synthesize(sent):
+                                            wf.writeframes(chunk.audio_int16_bytes)
+                                    q.put(p_file)
+                                except Exception:
+                                    pass
+                            q.put(None)
+
+                        threading.Thread(target=_producer, daemon=True).start()
+                        try:
+                            pygame.mixer.init()
+                            while True:
+                                p_file = q.get()
+                                if p_file is None:
+                                    break
+                                pygame.mixer.music.load(p_file)
+                                pygame.mixer.music.play()
+                                while pygame.mixer.music.get_busy():
+                                    pygame.time.Clock().tick(15)
+                                try:
+                                    os.remove(p_file)
+                                except OSError:
+                                    pass
+                            pygame.mixer.quit()
+                        except Exception as e:
+                            print(f"Failed to play audio: {e}")
+                        return ""
+
+                try:
+                    audio_file = os.path.join(media_dir, filename + ".wav")
+                    with wave.open(audio_file, 'w') as f:
+                        f.setnchannels(1)
+                        f.setsampwidth(2)
+                        f.setframerate(active_sr)
+                        for chunk in active_voice.synthesize(tts_text):
+                            f.writeframes(chunk.audio_int16_bytes)
+                except Exception as e:
+                    print(f"Offline Piper TTS failed: {e}. Falling back to Edge-TTS.")
+                    audio_file = os.path.join(media_dir, filename + ".mp3")
+                    if not _synth_edge():
+                        return ""
+                    is_online = True
             
         if getattr(self, 'play_on_laptop', True):
             try:
