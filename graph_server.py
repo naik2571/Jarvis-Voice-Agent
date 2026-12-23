@@ -1188,3 +1188,57 @@ async def view_activity_logs(lines: int = 50, pin: str = None):
         "count": min(lines, 500),
         "logs": get_recent_logs(max_lines=lines)
     }
+
+
+def _env_file_path() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.join(os.path.dirname(sys.executable), ".env")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+
+
+@app.get("/settings/keys")
+async def get_env_keys(pin: str = None):
+    """List configured .env key names with masked values (PIN-protected)."""
+    if not hmac.compare_digest((pin or "").strip(), CORRECT_PIN.strip()):
+        return {"error": "Unauthorized. Incorrect PIN."}
+    path = _env_file_path()
+    masked = {}
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                masked[k] = ("***" + v[-4:]) if len(v) > 4 else ("***" if v else "")
+    return {"status": "ok", "keys": masked}
+
+
+@app.post("/settings/keys")
+async def set_env_key(pin: str = Form(...), key: str = Form(...), value: str = Form(...)):
+    """Add or update an API key or setting in .env (PIN-protected)."""
+    if not hmac.compare_digest((pin or "").strip(), CORRECT_PIN.strip()):
+        return {"error": "Unauthorized. Incorrect PIN."}
+    clean_key = key.strip().upper().replace(" ", "_")
+    if not clean_key or not clean_key.replace("_", "").isalnum():
+        return {"error": "Invalid key name. Use letters, numbers, and underscores only."}
+    clean_val = value.strip()
+    path = _env_file_path()
+    lines = []
+    updated = False
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip().startswith(f"{clean_key}="):
+                    lines.append(f"{clean_key}={clean_val}\n")
+                    updated = True
+                else:
+                    lines.append(line if line.endswith("\n") else line + "\n")
+    if not updated:
+        lines.append(f"{clean_key}={clean_val}\n")
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    os.environ[clean_key] = clean_val
+    return {"status": "ok", "key": clean_key, "updated": updated}
