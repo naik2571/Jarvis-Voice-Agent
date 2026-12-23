@@ -104,11 +104,6 @@ def check_license(license_key: str, preferred_provider: str = None) -> tuple[boo
     if not key:
         return False, "License key is missing.", "none"
 
-    # Master developer testing bypass
-    if key in ["DEV-TEST-KEY-2026", "JARVIS-LIFETIME-ADMIN"]:
-        _save_cache(key, "developer")
-        return True, "Developer Master License Active", "developer"
-
     # If preferred provider is known, check that one first
     providers_to_test = ["lemonsqueezy", "gumroad"]
     if preferred_provider == "gumroad":

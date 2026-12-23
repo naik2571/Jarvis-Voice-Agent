@@ -4,9 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jarvis-ai-os"
-version = "2.0.1"
+version = "2.0.2"
 description = "Jarvis AI OS — Unified CLI, Web App, and Two-Lane Execution Bridge"
 readme = "README.md"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "fastapi",
@@ -57,6 +58,7 @@ Issues = "https://github.com/naik2571/Jarvis-Voice-Agent/issues"
 
 [project.scripts]
 jarvis = "cli:main"
+jarvis-docs = "cli:docs"
 
 [tool.setuptools]
 py-modules = [

@@ -9,7 +9,7 @@ Usage:
   jarvis --stream "explain quantum"   Token-by-token streaming output
   jarvis --safe                       Block dangerous tools unconditionally
   jarvis --thread work                Named persistent SqliteSaver session
-  jarvis web                          Start local FastAPI web app (127.0.0.1:8000)
+  jarvis web                          Start local FastAPI web app (127.0.0.1:1407)
   jarvis mobile                       Start full remote/mobile server (graph_main.py)
   jarvis voice [--once] [--speak] [--wake]  Start local PC mic (VAD + openwakeword)
   jarvis code "<prompt>"              Offload coding task to Antigravity CLI (agy.exe)
@@ -31,6 +31,12 @@ import subprocess
 import sys
 import time
 from typing import Optional
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 from execution_bridge import get_bridge
 
@@ -70,13 +76,14 @@ def _print_help():
         "\nJarvis CLI — Commands & Subcommands:\n"
         "  jarvis                         Interactive REPL\n"
         "  jarvis \"<cmd>\"                 Run a single command\n"
-        "  jarvis web [--port 8000]       Start local FastAPI web app\n"
+        "  jarvis web [--port 1407]       Start local FastAPI web app\n"
         "  jarvis mobile                  Start remote/mobile server (IP monitor + ngrok)\n"
         "  jarvis voice [--once] [--speak] [--wake]  PC mic VAD + openwakeword (15s window)\n"
         "  jarvis code \"<prompt>\"         Offload coding task to Antigravity CLI (0 API tokens)\n"
         "  jarvis plan \"<prompt>\"         Preview safe JSON TaskPlan (no execution)\n"
         "  jarvis taskflow \"<prompt>\"     Opt-in: TaskFlow daemon (status | abort | prompt)\n"
         "  jarvis setup                   Run setup wizard\n"
+        "  jarvis docs [--open]           Print documentation & manual links (or open in browser)\n"
         "  jarvis status                  Show RAM, DB, provider, and bridge state\n"
         "  jarvis logs [n]                Show last n log lines (default 15)\n"
         "  jarvis bridge [cancel]         Show or cancel ExecutionBridge tasks\n"
@@ -92,6 +99,31 @@ def _print_help():
         "  /help /status /bridge /logs [n] /safe on|off /clean /clear /quit\n"
         "  Aliases: vol <0-100>, ss, shot, lock, desktop, ls-logs\n"
     )
+
+
+DOCS_URL = "https://github.com/naik2571/Jarvis-Voice-Agent#readme"
+MANUAL_URLS = [
+    ("User Manual", "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/Jarvis_User_Manual.pdf"),
+    ("Installation Guide", "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/docs/Jarvis_Installation_Guide.pdf"),
+    ("Commands Cheat Sheet", "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/docs/Jarvis_Commands_Cheat_Sheet.pdf"),
+    ("Project Overview", "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/docs/Jarvis_Project_Overview.pdf"),
+    ("Codebase Statistics", "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/docs/Jarvis_Codebase_Statistics.pdf"),
+    ("Test Run 2 Report", "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/docs/Jarvis_Test_Run_2.pdf"),
+    ("Test Run 3 Report", "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/docs/Jarvis_Test_Run_3.pdf"),
+]
+
+
+def docs():
+    """Print Jarvis AI OS documentation and manual links (pass --open to launch in browser)."""
+    import webbrowser
+    print("\nJarvis AI OS — Documentation & Manuals:")
+    print(f"  Docs Home:     {DOCS_URL}")
+    print("  PyPI Page:     https://pypi.org/project/jarvis-ai-os/")
+    for title, url in MANUAL_URLS:
+        print(f"  {title:<22} {url}")
+    print()
+    if "--open" in sys.argv[1:]:
+        webbrowser.open(DOCS_URL)
 
 
 def _clean_media() -> int:
@@ -200,8 +232,9 @@ def _run_command(
 
         if approval_required and not as_json:
             gate = "CLOUD" if paused_cloud else "LOCAL"
-            action = state.values.get("intent_action") or state.values.get("command", "")
-            target = state.values.get("intent_target", "")
+            action = state.values.get("intent_action") or "ACTION"
+            # Always display the actual current command on CLOUD approvals (never a stale intent_target)
+            target = (state.values.get("command") or "") if paused_cloud else (state.values.get("intent_target") or state.values.get("command") or "")
             print(f"\n[APPROVAL REQUIRED - {gate}]")
             print(f"  Action : {action}")
             if target:
@@ -252,7 +285,7 @@ def _run_command(
     return response_text
 
 
-def _launch_web(port: int = 8000, host: str = "127.0.0.1"):
+def _launch_web(port: int = 1407, host: str = "127.0.0.1"):
     print(f"Starting Jarvis local web app at http://{host}:{port} ...")
     import uvicorn
     from graph_server import app
@@ -283,7 +316,7 @@ def main():
     parser.add_argument("--once", action="store_true", help="Capture a single utterance in 'jarvis voice'")
     parser.add_argument("--speak", action="store_true", help="Speak replies aloud in 'jarvis voice'")
     parser.add_argument("--wake", action="store_true", help="Require 'Hey Jarvis' wake word (openwakeword + 15s window)")
-    parser.add_argument("--port", type=int, default=8000, help="Port for 'jarvis web'")
+    parser.add_argument("--port", type=int, default=1407, help="Port for 'jarvis web'")
     parser.add_argument("--host", default="127.0.0.1", help="Host for 'jarvis web'")
     ns = parser.parse_args()
 
@@ -427,6 +460,12 @@ def main():
         if low in ("/quit", "/exit", "exit", "quit"):
             print("Goodbye!")
             break
+        elif low.startswith("jarvis "):
+            print(
+                f"[TIP] You are already inside the jarvis> chat prompt.\n"
+                f"      Type /quit first, then run '{cmd}' in your Windows Command Prompt.\n"
+            )
+            continue
         elif low == "/help":
             _print_help()
             continue

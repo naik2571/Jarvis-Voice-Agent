@@ -239,7 +239,16 @@ class SetupWizard(tk.Tk):
                  fg=ACCENT, bg=BG2).pack(side="left", padx=24)
         self._phase_label = tk.Label(hdr, text="Welcome",
                                      font=(FONT, 11), fg=SUBTEXT, bg=BG2)
-        self._phase_label.pack(side="right", padx=24)
+        self._phase_label.pack(side="right", padx=(6, 24))
+        docs_btn = tk.Label(hdr, text="Docs ↗", font=(FONT, 10, "underline"),
+                            fg=ACCENT, bg=BG2, cursor="hand2")
+        docs_btn.pack(side="right", padx=12)
+        docs_btn.bind(
+            "<Button-1>",
+            lambda _e: __import__("webbrowser").open(
+                "https://github.com/naik2571/Jarvis-Voice-Agent#readme"
+            ),
+        )
 
     def _build_progress_dots(self):
         dot_frame = tk.Frame(self, bg=BG, pady=8)
