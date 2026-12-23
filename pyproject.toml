@@ -4,9 +4,56 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jarvis-ai-os"
-version = "2.0.0"
+version = "2.0.1"
 description = "Jarvis AI OS — Unified CLI, Web App, and Two-Lane Execution Bridge"
+readme = "README.md"
 requires-python = ">=3.10"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
+    "python-dotenv",
+    "pyyaml",
+    "pydantic",
+    "ollama",
+    "openai",
+    "langgraph",
+    "langgraph-checkpoint-sqlite",
+    "fastembed",
+    "chromadb",
+    "smolagents",
+    "apscheduler",
+    "ddgs",
+    "duckduckgo-search",
+    "pypdf",
+    "mss",
+    "pillow",
+    "opencv-python",
+    "playwright",
+    "pyautogui",
+    "pycaw; sys_platform == 'win32'",
+    "pyperclip",
+    "uiautomation; sys_platform == 'win32'",
+    "pygame",
+    "sounddevice",
+    "openwakeword",
+    "faster-whisper",
+    "piper-tts",
+    "edge-tts",
+    "pyngrok",
+    "psutil",
+    "wmi; sys_platform == 'win32'",
+    "pywin32; sys_platform == 'win32'",
+    "fpdf",
+]
+
+[project.urls]
+Homepage = "https://github.com/naik2571/Jarvis-Voice-Agent"
+Documentation = "https://github.com/naik2571/Jarvis-Voice-Agent/tree/main/docs"
+"User Manual" = "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/Jarvis_User_Manual.pdf"
+"Installation Guide" = "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/docs/Jarvis_Installation_Guide.pdf"
+"Commands Cheat Sheet" = "https://github.com/naik2571/Jarvis-Voice-Agent/blob/main/docs/Jarvis_Commands_Cheat_Sheet.pdf"
+Issues = "https://github.com/naik2571/Jarvis-Voice-Agent/issues"
 
 [project.scripts]
 jarvis = "cli:main"

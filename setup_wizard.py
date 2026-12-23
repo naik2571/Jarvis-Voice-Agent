@@ -585,6 +585,47 @@ class SetupWizard(tk.Tk):
             entry.pack(side="left", ipady=3, padx=(0, 6))
             tk.Label(row, text=hint, font=(FONT, 8), fg=SUBTEXT, bg=BG).pack(side="left")
 
+        # 7. Dynamic Extra API Keys ("+ Add another API key")
+        self.extra_api_rows = []
+        extra_header = tk.Frame(self._body_frame, bg=BG)
+        extra_header.pack(fill="x", pady=(8, 2))
+        tk.Label(extra_header, text="Extra / Custom API Keys", font=(FONT, 9, "bold"),
+                 fg=SUBTEXT, bg=BG).pack(side="left")
+
+        extra_container = tk.Frame(self._body_frame, bg=BG)
+        extra_container.pack(fill="x")
+
+        def _add_extra_api_row():
+            name_var = tk.StringVar()
+            val_var = tk.StringVar()
+            erow = tk.Frame(extra_container, bg=BG)
+            erow.pack(fill="x", pady=2)
+            name_entry = tk.Entry(erow, textvariable=name_var, font=(FONT, 9),
+                                  bg=BG3, fg=TEXT, insertbackground=ACCENT,
+                                  relief="flat", width=22)
+            name_entry.pack(side="left", ipady=3, padx=(0, 6))
+            name_entry.insert(0, "CUSTOM_API_KEY")
+            val_entry = tk.Entry(erow, textvariable=val_var, font=(FONT, 9),
+                                 bg=BG3, fg=TEXT, insertbackground=ACCENT,
+                                 relief="flat", width=30)
+            val_entry.pack(side="left", ipady=3, padx=(0, 6))
+            entry_tuple = (name_var, val_var, erow)
+            self.extra_api_rows.append(entry_tuple)
+
+            def _remove():
+                erow.destroy()
+                if entry_tuple in self.extra_api_rows:
+                    self.extra_api_rows.remove(entry_tuple)
+
+            tk.Button(erow, text="✕", font=(FONT, 9), fg=RED, bg=BG2,
+                      relief="flat", cursor="hand2", padx=6,
+                      command=_remove).pack(side="left")
+
+        tk.Button(extra_header, text="+ Add another API key", font=(FONT, 9, "bold"),
+                  fg=ACCENT, bg=BG2, activeforeground=TEXT, activebackground=BG3,
+                  relief="flat", cursor="hand2", padx=8, pady=2,
+                  command=_add_extra_api_row).pack(side="right")
+
         # Language Picker (Global Top 10 Fallback)
         self.SUPPORTED_LANGUAGES = {
             "English Only": None,
@@ -951,7 +992,13 @@ class SetupWizard(tk.Tk):
                 env_content += f"JARVIS_LANG_NAME={lang}\n"
                 env_content += f"JARVIS_LANG_CODE={lang_data['code']}\n"
                 env_content += f"JARVIS_VOICE_ONLINE={lang_data['edge']}\n"
-                
+
+            for name_var, val_var, _ in getattr(self, "extra_api_rows", []):
+                k = name_var.get().strip().upper().replace(" ", "_")
+                v = val_var.get().strip()
+                if k and v:
+                    env_content += f"{k}={v}\n"
+
             with open(_env_path(), "w", encoding="utf-8") as f:
                 f.write(env_content)
             self._log("✅  Configuration saved to .env")
