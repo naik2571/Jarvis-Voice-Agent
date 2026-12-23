@@ -313,7 +313,7 @@ def main():
     parser.add_argument("--stream", action="store_true", help="Stream output live")
     parser.add_argument("--safe", action="store_true", help="Enable safe mode (block dangerous tools)")
     parser.add_argument("--thread", default="cli_default", help="Persistent SqliteSaver thread ID")
-    parser.add_argument("--version", action="version", version="jarvis-ai-os 2.0.3")
+    parser.add_argument("--version", action="version", version="jarvis-ai-os 2.0.4")
     parser.add_argument("--concurrent", action="store_true", help="Run on opt-in parallel bridge lane")
     parser.add_argument("--once", action="store_true", help="Capture a single utterance in 'jarvis voice'")
     parser.add_argument("--speak", action="store_true", help="Speak replies aloud in 'jarvis voice'")

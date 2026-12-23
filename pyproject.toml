@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jarvis-ai-os"
-version = "2.0.3"
+version = "2.0.4"
 description = "Jarvis AI OS — Unified CLI, Web App, and Two-Lane Execution Bridge"
 readme = "README.md"
 license-files = ["LICENSE"]

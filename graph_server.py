@@ -1197,9 +1197,13 @@ def _env_file_path() -> str:
 
 
 @app.get("/settings/keys")
-async def get_env_keys(pin: str = None):
-    """List configured .env key names with masked values (PIN-protected)."""
-    if not hmac.compare_digest((pin or "").strip(), CORRECT_PIN.strip()):
+async def get_env_keys(request: Request):
+    """List configured .env key names with masked values (X-PIN header + rate-limited)."""
+    client_ip = request.client.host if request.client else "unknown"
+    if _is_rate_limited(client_ip):
+        return {"error": "Too many requests. Please wait before retrying."}
+    pin = request.headers.get("X-PIN", "")
+    if not hmac.compare_digest(pin.strip(), CORRECT_PIN.strip()):
         return {"error": "Unauthorized. Incorrect PIN."}
     path = _env_file_path()
     masked = {}
@@ -1217,9 +1221,13 @@ async def get_env_keys(pin: str = None):
 
 
 @app.post("/settings/keys")
-async def set_env_key(pin: str = Form(...), key: str = Form(...), value: str = Form(...)):
-    """Add or update an API key or setting in .env (PIN-protected)."""
-    if not hmac.compare_digest((pin or "").strip(), CORRECT_PIN.strip()):
+async def set_env_key(request: Request, key: str = Form(...), value: str = Form(...)):
+    """Add or update an API key or setting in .env (X-PIN header + rate-limited)."""
+    client_ip = request.client.host if request.client else "unknown"
+    if _is_rate_limited(client_ip):
+        return {"error": "Too many requests. Please wait before retrying."}
+    pin = request.headers.get("X-PIN", "")
+    if not hmac.compare_digest(pin.strip(), CORRECT_PIN.strip()):
         return {"error": "Unauthorized. Incorrect PIN."}
     clean_key = key.strip().upper().replace(" ", "_")
     if not clean_key or not clean_key.replace("_", "").isalnum():
