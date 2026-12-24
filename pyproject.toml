@@ -82,4 +82,5 @@ py-modules = [
     "license_manager",
     "feedback_manager",
     "setup_wizard",
+    "jarvis_knowledge",
 ]

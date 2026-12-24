@@ -2,7 +2,9 @@
 
 **Jarvis AI OS** is a unified CLI, FastAPI web interface, voice agent, and two-lane execution bridge powered by multi-tier cloud/local AI routing (Gemini, OpenAI, DeepSeek, Groq, and local Ollama).
 
-## Installation
+## Installation (Required)
+
+> **Important:** Install Jarvis AI OS via **PyPI (`pip`)** to run it. Do **not** clone or run directly from GitHub — this repository hosts documentation, PDF manuals, and release tags.
 
 ```powershell
 pip install jarvis-ai-os

@@ -125,8 +125,23 @@ def _in_volume_context() -> bool:
 
 def nlp_router(state: AgentState):
     cmd_lower = state["command"].lower().strip()
-    
-    if cmd_lower in EXIT_COMMANDS or any(p in cmd_lower for p in ("close jarvis", "exit jarvis", "quit jarvis", "stop jarvis", "shut down jarvis", "shutdown jarvis")):
+
+    # 3-layer token canonicalization + negation guard (safe, zero-latency)
+    _toks = set(re.findall(r"[a-z']+", cmd_lower))
+    _has_negation = bool(_toks & {"don't", "dont", "not", "never", "why"})
+    _canon = cmd_lower
+    for _src, _dst in (
+        ("laptop", "pc"), ("computer", "pc"), ("machine", "pc"),
+        ("desktop", "pc"), ("system", "pc"),
+        ("sound", "volume"), ("audio", "volume"), ("awaz", "volume"),
+    ):
+        _canon = re.sub(rf"\b{_src}\b", _dst, _canon)
+    _ctoks = set(re.findall(r"[a-z']+", _canon))
+
+    if not _has_negation and (
+        cmd_lower in EXIT_COMMANDS
+        or any(p in cmd_lower for p in ("close jarvis", "exit jarvis", "quit jarvis", "quaid jarvis", "quate jarvis", "stop jarvis", "shut down jarvis", "shutdown jarvis"))
+    ):
         return {"intent_action": "TERMINATE", "intent_target": "Jarvis", "is_dangerous": True}
 
     # 0. Instant (<1ms) local fast-path for lone wake-word bleed, date, time, and PC stats
@@ -138,11 +153,12 @@ def nlp_router(state: AgentState):
         return {"intent_action": "NATIVE_INFO", "intent_target": "greeting", "is_dangerous": False}
     if any(p in cmd_lower for p in ("what time", "time right now", "current time", "what's the time", "whats the time")):
         return {"intent_action": "NATIVE_INFO", "intent_target": "time", "is_dangerous": False}
-    if any(p in cmd_lower for p in ("what is the day", "what day is it", "today's date", "todays date", "what is the date", "current date")):
+    if any(p in cmd_lower for p in ("what is the day", "what is that day", "what day is it", "what day", "day today", "today's date", "todays date", "today date", "what is the date", "current date")):
         return {"intent_action": "NATIVE_INFO", "intent_target": "date", "is_dangerous": False}
-    if any(p in cmd_lower for p in ("state of my pc", "state of the pc", "status of my pc", "status of the pc", "pc status", "system status", "cpu usage", "ram usage", "my pc stats", "how is my pc", "how is the pc", "health of pc", "health of my pc", "health of the pc", "pc health", "system health", "computer health")):
+    # Two-slot PC/laptop health check (canonicalized: laptop/computer/machine/desktop/system -> pc)
+    if not _has_negation and "pc" in _ctoks and bool(_ctoks & {"state", "status", "health", "stats", "specs", "usage", "cpu", "ram", "memory", "disk", "storage", "battery"}):
         return {"intent_action": "NATIVE_INFO", "intent_target": "pc_stats", "is_dangerous": False}
-    if any(p in cmd_lower for p in ("what is the volume", "what's the volume", "whats the volume", "current volume", "volume right now", "volume level")):
+    if not _has_negation and "volume" in _ctoks and bool(_ctoks & {"what", "what's", "whats", "current", "check", "level"}):
         _mark_volume_context()
         return {"intent_action": "NATIVE_INFO", "intent_target": "get_volume", "is_dangerous": False}
 
@@ -491,7 +507,7 @@ def native_executor(state: AgentState):
                 response = f"[EN] Antigravity CLI error: {e}"
 
     elif action == "TERMINATE":
-        response = "Shutting down the Smart Remote server. Goodbye sir."
+        response = "Shutting down Jarvis. Goodbye sir."
         def kill():
             import time; time.sleep(2)
             import signal; os.kill(os.getpid(), signal.SIGTERM)
@@ -539,7 +555,15 @@ def cloud_agent(state: AgentState):
         # dangerous_approved is True only when the user explicitly approved it via HITL
         # This flag is forwarded to cloud_engine to allow dangerous tool calls.
         dangerous_approved = bool(state.get("dangerous_approved", False) or state.get("cloud_is_dangerous", False))
-        for chunk in cloud_engine.process_multimodal(cmd, use_search=use_search,
+        effective_cmd = cmd
+        try:
+            from jarvis_knowledge import get_self_knowledge_context
+            kb_block = get_self_knowledge_context(cmd)
+            if kb_block:
+                effective_cmd = cmd + kb_block
+        except Exception:
+            pass
+        for chunk in cloud_engine.process_multimodal(effective_cmd, use_search=use_search,
                                                      include_screen=needs_screen,
                                                      user_image=img, stream=True,
                                                      safe_mode=safe_mode,
